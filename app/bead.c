@@ -1,13 +1,5 @@
 #include "bead.h"
 
-// 定义珠子结构体
-typedef struct Bead
-{
-    unsigned int index;
-    BeadColor color;       // 珠子的颜色
-    struct list_head list; // 双向链表节点
-} Bead;
-
 static LIST_HEAD(bead_list);
 
 // 获取随机枚举值的函数
@@ -49,6 +41,13 @@ static int bead_list_check()
     return ERROE_NULL;
 }
 
+static bead_list_update index_cb = NULL;
+void bead_list_index_cb_register(bead_list_update cb)
+{
+    index_cb = cb;
+    return;
+}
+
 // 列表编号函数
 static int bead_list_index()
 {
@@ -59,6 +58,10 @@ static int bead_list_index()
         pos->index = count;
         count++;
     }
+
+    if (index_cb)
+        (*index_cb)(bead_list);
+
     return ERROE_NULL;
 }
 
@@ -173,6 +176,17 @@ static int bead_list_shoot_clear(BeadColor color, unsigned int index)
     }
     bead_list_index();
     return ERROE_NULL;
+}
+
+unsigned int bead_list_get_length(void)
+{
+    struct Bead *pos;
+    unsigned int count = 0;
+    list_for_each_entry(pos, &bead_list, list)
+    {
+        count++;
+    }
+    return count;
 }
 
 int bead_list_shoot(BeadColor color, unsigned int index)
