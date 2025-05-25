@@ -58,6 +58,7 @@ mkdir build
 cd build
 cmake ../
 make pig
+(cmake --build .)
 ```
 ```bash
 ./pig

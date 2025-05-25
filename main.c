@@ -1,23 +1,23 @@
 // lib
-//#include <SDL2/SDL.h>
+// #include <SDL2/SDL.h>
 #include "SDL.h"
 #include <stdio.h>
 #include <assert.h>
 
 // usr lib
-#include "app.h"
+#include "bead.h"
 #include "gui.h"
 
 int main(int argc, char *argv[])
 {
-    app_init();
+    bead_list_init();
     gui_init();
 
     while (1)
     {
         int break_ret;
 
-        app_loop();
+        bead_list_shoot(2, 5);
 
         break_ret = gui_loop();
         if (break_ret)
@@ -29,4 +29,3 @@ int main(int argc, char *argv[])
 
     return 0;
 }
-
