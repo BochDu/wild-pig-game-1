@@ -45,7 +45,7 @@ void draw_bg()
 
 int gui_init(void)
 {
-    int ret = gui_sdl_init();
+    int ret = gui_sdl_init("Pig", 1280, 720, SDL_WINDOW_SHOWN);
     assert(ret == 0);
 
     gui_resources_init();
