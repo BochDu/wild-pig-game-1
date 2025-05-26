@@ -39,6 +39,7 @@ int bead_list_add(void);
 
 // init
 int bead_list_init(void);
+void bead_list_destroy(void);
 
 // cb
 typedef void (*bead_list_update)(struct list_head bead_list);

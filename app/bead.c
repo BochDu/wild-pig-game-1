@@ -203,10 +203,8 @@ int bead_list_shoot(BeadColor color, unsigned int index)
     if (ret < 0)
         return ret;
 
-    bead_list_show();
-
     ret = bead_list_shoot_check(color, index);
-    printf("ret:%d\n", ret);
+
     if (ret < 0)
     {
         return ERROE_NULL;
@@ -262,4 +260,15 @@ int bead_list_init(void)
         }
     }
     return ERROE_NULL;
+}
+
+void bead_list_destroy(void)
+{
+    struct Bead *pos, *tmp;
+    list_for_each_entry_safe(pos, tmp, &bead_list, list)
+    {
+        list_del(&pos->list);
+        free(pos);
+    }
+    INIT_LIST_HEAD(&bead_list);
 }

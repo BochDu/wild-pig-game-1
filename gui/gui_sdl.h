@@ -23,5 +23,6 @@ int gui_sdl_deinit(void);
 
 SDL_Renderer *gui_sdl_get_renderer(void);
 int gui_sdl_get_state(void);
+SDL_Window *gui_sdl_get_window(void);
 
 #endif

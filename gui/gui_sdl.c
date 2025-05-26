@@ -57,3 +57,8 @@ int gui_sdl_get_state(void)
 {
     return gui_sdl.gui_sdl_state;
 }
+
+SDL_Window *gui_sdl_get_window(void)
+{
+    return gui_sdl.window;
+}

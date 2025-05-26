@@ -13,18 +13,12 @@ int main(int argc, char *argv[])
     bead_list_init();
     gui_init();
 
-    while (1)
+
+
+    while (gui_loop() == 0)
     {
-        int break_ret;
 
         bead_list_shoot(2, 5);
-
-        break_ret = gui_loop();
-        if (break_ret)
-        {
-            printf("gui_loop break_ret : %d\n", break_ret);
-            break;
-        }
     }
 
     return 0;
