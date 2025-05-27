@@ -21,6 +21,8 @@ if %errorlevel% neq 0 (
     if "%OS%"=="Windows_NT" (
         rem 复制可执行文件依赖库
         copy "%PROJECT_PATH%\build\3rd\SDL\SDL2d.dll" "%PROJECT_PATH%\build\" > nul
+        rem 复制图片资源
+        copy "%PROJECT_PATH%\resources\*" "%PROJECT_PATH%\build\" > nul
     )
 
     rem 生成pig.exe
