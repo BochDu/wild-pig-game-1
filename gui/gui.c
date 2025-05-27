@@ -16,7 +16,7 @@ SDL_Surface *bg_img = NULL;
 static int gui_resources_init(void)
 {
     // 加载背景图
-    bg_img = SDL_LoadBMP("background.bmp");
+    bg_img = SDL_LoadBMP("test.bmp");
     if (bg_img == NULL)
     {
         printf("SDL_LoadBMP fail: %s\n", SDL_GetError());
@@ -34,12 +34,10 @@ void draw_bg()
     SDL_Window *window = gui_sdl_get_window();
     SDL_Surface *screen = SDL_GetWindowSurface(window);
 
-    SDL_Rect src1 = {x_bg, 0, img->w, img->h};          // 捕获图片区域1
-    SDL_Rect src2 = {0, 0, x_bg, img->h};               // 捕获图片区域2
-    SDL_Rect put1 = {0, 0, img->w - x_bg, img->h};      // 显示区域1
-    SDL_Rect put2 = {img->w - x_bg, 0, img->w, img->h}; // 显示区域2
-    SDL_BlitSurface(img, &src1, screen, &put1);
-    SDL_BlitSurface(img, &src2, screen, &put2);
+    SDL_Rect src = {0, 0, img->w, img->h};
+    SDL_Rect dest = {0, 0, img->w, img->h};
+    SDL_BlitSurface(img, &src, screen, &dest);
+    
     SDL_UpdateWindowSurface(window);
 }
 
