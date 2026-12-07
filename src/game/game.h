@@ -5,21 +5,24 @@
 #include <stdint.h>
 
 #define GAME_STEP (1.0f / 120.0f)
-#define ARENA_X 8.8f
-#define ARENA_Y 5.15f
+#define ARENA_RADIUS 6.4f
+#define INNER_RADIUS 4.8f
+#define OUTER_WEIGHT_LOSS 5.0f
 #define START_WEIGHT 55.0f
 #define GOAL_WEIGHT 200.0f
 #define BOSS_START_WEIGHT 150.0f
 #define BOSS_MAX_WEIGHT 180.0f
-#define AIM_TIME .60f
+#define AIM_TIME .52f
+#define BOSS_CHARGE_SPEED 11.2f
+#define BOSS_CHARGE_RANGE 4.35f
 #define FULL_ENERGY 100.0f
-#define DASH_COST 24.0f
+#define DASH_COST 18.0f
 #define MIN_ACTIVE_ENERGY 1.0f
 #define PLAYER_MIN_WEIGHT 40.0f
 #define BOSS_MIN_WEIGHT 120.0f
 #define RECOVERY_WEIGHT_COST .25f
 #define CHARGE_GRAZE .18f
-#define DIGEST_TIME 7.0f
+#define DIGEST_RATE 2.0f
 #define FOOD_COUNT 5
 #define OBSTACLE_COUNT 4
 
@@ -49,9 +52,9 @@ typedef struct {
     BossMode boss_mode;
     GameEvent event;
     uint32_t rng;
-    float time, weight, pending, digest, boss_timer, boss_cooldown, pair_lock, event_time;
-    float boss_weight, boss_pending, boss_digest;
-    float eat_progress;
+    float time, weight, pending, boss_timer, boss_cooldown, pair_lock, event_time;
+    float boss_weight, boss_pending;
+    float eat_progress, boss_eat_progress;
     int eat_slot, boss_slot, meals, hits;
 } Game;
 
@@ -60,5 +63,6 @@ void game_begin(Game *game);
 void game_step(Game *game, GameInput input);
 float game_player_radius(const Game *game);
 float game_boss_radius(const Game *game);
+bool game_in_outer_ring(Vec2 pos);
 
 #endif

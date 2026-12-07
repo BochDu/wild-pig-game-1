@@ -3,16 +3,16 @@
 #include <math.h>
 
 static const Obstacle obstacle_sites[OBSTACLE_COUNT] = {
-    {{-5.45f, -2.10f}, .63f, true}, {{4.35f, -2.45f}, .71f, true},
-    {{2.15f, 2.65f}, .50f, false}, {{-5.70f, 2.65f}, .62f, false}
+    {{-3.10f, -2.45f}, .63f, true}, {{2.55f, -2.85f}, .71f, true},
+    {{2.10f, 2.65f}, .50f, false}, {{-3.95f, 2.70f}, .62f, false}
 };
 
 static const Vec2 forage_sites[FOOD_COUNT][3] = {
-    {{-6.8f, -3.55f}, {-7.1f, -1.45f}, {-5.8f, -.6f}},
-    {{-1.1f, -3.65f}, {-.2f, -3.6f}, {-2.6f, -3.5f}},
-    {{5.85f, -1.5f}, {6.65f, -.1f}, {6.7f, -3.1f}},
-    {{4.6f, 2.7f}, {6.5f, 2.7f}, {3.45f, 3.55f}},
-    {{-2.8f, 2.6f}, {-1.35f, 3.65f}, {-.15f, 1.55f}}
+    {{-5.3f, -1.6f}, {-5.5f, -.6f}, {-4.75f, -.65f}},
+    {{-1.0f, -4.9f}, {.2f, -5.2f}, {-1.7f, -4.45f}},
+    {{5.05f, -1.45f}, {5.5f, -.2f}, {4.8f, -2.9f}},
+    {{4.15f, 2.8f}, {4.3f, 3.5f}, {3.15f, 4.45f}},
+    {{-2.0f, 3.15f}, {-1.4f, 4.5f}, {-.15f, 1.65f}}
 };
 
 static const float food_energy[] = {9, 13, 6};
@@ -25,17 +25,18 @@ typedef struct {
 } Motion;
 
 static const Motion light_motion = {
-    .run_speed = 4.35f, .acceleration = 35, .brake = 42, .turn = 36,
-    .charge_speed = 8.6f, .charge_acceleration = 49, .charge_duration = .34f
+    .run_speed = 5.15f, .acceleration = 44, .brake = 54, .turn = 47,
+    .charge_speed = 10.2f, .charge_acceleration = 62, .charge_duration = .32f
 };
 static const Motion heavy_motion = {
-    .run_speed = 3.8f, .acceleration = 17, .brake = 19, .turn = 14,
-    .charge_speed = 9.4f, .charge_acceleration = 30, .charge_duration = .53f
+    .run_speed = 4.5f, .acceleration = 23, .brake = 26, .turn = 19,
+    .charge_speed = 11.1f, .charge_acceleration = 41, .charge_duration = .49f
 };
 static const Motion boss_motion = {
-    .acceleration = 19, .brake = 24, .turn = 17,
-    .charge_speed = 9.5f, .charge_acceleration = 35, .charge_duration = .52f
+    .acceleration = 25, .brake = 31, .turn = 22,
+    .charge_speed = BOSS_CHARGE_SPEED, .charge_acceleration = 46, .charge_duration = .49f
 };
+static const float charge_impact_scale = .85f;
 
 static Vec2 add(Vec2 a, Vec2 b) { return (Vec2){a.x + b.x, a.y + b.y}; }
 static Vec2 sub(Vec2 a, Vec2 b) { return (Vec2){a.x - b.x, a.y - b.y}; }
@@ -58,6 +59,11 @@ static float lerp(float a, float b, float t) { return a + (b - a) * t; }
 static float growth_fraction(float weight)
 {
     return clamp((weight - START_WEIGHT) / (GOAL_WEIGHT - START_WEIGHT), 0, 1);
+}
+
+static float eat_step(FoodKind kind, float weight)
+{
+    return GAME_STEP / (eat_duration[kind] * lerp(2.1f, .65f, growth_fraction(weight)));
 }
 
 static Motion player_motion(float weight)
@@ -116,13 +122,9 @@ static void take_food(Game *g, int slot, bool player)
     pig->energy = fminf(FULL_ENERGY, pig->energy + food_energy[food->kind]);
     if (player) {
         ++g->meals;
-        if (g->weight < GOAL_WEIGHT) {
-            if (g->pending <= 0) g->digest = DIGEST_TIME;
-            g->pending = fminf(GOAL_WEIGHT - g->weight, g->pending + food_weight[food->kind]);
-        }
+        g->pending = fminf(GOAL_WEIGHT - g->weight, g->pending + food_weight[food->kind]);
         signal_event(g, EVENT_ATE, 1.55f);
-    } else if (g->boss_weight < BOSS_MAX_WEIGHT) {
-        if (g->boss_pending <= 0) g->boss_digest = DIGEST_TIME;
+    } else {
         g->boss_pending = fminf(BOSS_MAX_WEIGHT - g->boss_weight, g->boss_pending + food_weight[food->kind]);
     }
     food->ripe = false;
@@ -131,20 +133,21 @@ static void take_food(Game *g, int slot, bool player)
 
 static void place_obstacles(Game *g)
 {
+    for (int i = 0; i < OBSTACLE_COUNT; ++i) g->obstacles[i] = obstacle_sites[i];
     for (int i = 0; i < OBSTACLE_COUNT; ++i) {
-        Obstacle o = obstacle_sites[i];
+        Obstacle o = g->obstacles[i];
         for (int attempt = 0; attempt < 32; ++attempt) {
             float dx = ((float)(random_next(g) & 65535u) / 65535 - .5f) * 1.5f;
             float dy = ((float)(random_next(g) & 65535u) / 65535 - .5f) * 1.5f;
             Vec2 p = add(o.pos, (Vec2){dx, dy});
             float clearance = o.radius + .85f;
-            bool valid = fabsf(p.x) < ARENA_X - clearance && fabsf(p.y) < ARENA_Y - clearance &&
+            bool valid = len(p) < ARENA_RADIUS - clearance &&
                 len(sub(p, g->player.pos)) > clearance && len(sub(p, g->boss.pos)) > clearance;
             for (int j = 0; j < FOOD_COUNT; ++j)
                 for (int k = 0; k < 3; ++k)
                     if (len(sub(p, forage_sites[j][k])) < clearance) valid = false;
-            for (int j = 0; j < i; ++j)
-                if (len(sub(p, g->obstacles[j].pos)) < o.radius + g->obstacles[j].radius + 1.7f) valid = false;
+            for (int j = 0; j < OBSTACLE_COUNT; ++j)
+                if (j != i && len(sub(p, g->obstacles[j].pos)) < o.radius + g->obstacles[j].radius + 1.7f) valid = false;
             if (valid) { o.pos = p; break; }
         }
         g->obstacles[i] = o;
@@ -170,6 +173,12 @@ void game_reset(Game *g, uint32_t seed)
 void game_begin(Game *g) { if (g->phase == GAME_READY) g->phase = GAME_RUNNING; }
 float game_player_radius(const Game *g) { return .37f + .29f * growth_fraction(g->weight); }
 float game_boss_radius(const Game *g) { return .37f + .29f * growth_fraction(g->boss_weight); }
+
+bool game_in_outer_ring(Vec2 pos)
+{
+    float radius2 = dot(pos, pos);
+    return radius2 > INNER_RADIUS * INNER_RADIUS && radius2 <= ARENA_RADIUS * ARENA_RADIUS;
+}
 
 static int nearest_food(const Game *g, Vec2 pos, float range)
 {
@@ -202,7 +211,8 @@ static bool route_clear(const Game *g, Vec2 from, Vec2 to, float margin)
 
 static bool inside_arena(Vec2 p)
 {
-    return fabsf(p.x) <= ARENA_X - .35f && fabsf(p.y) <= ARENA_Y - .35f;
+    const float limit = ARENA_RADIUS - .35f;
+    return dot(p, p) <= limit * limit;
 }
 
 static bool clear_charge(const Game *g, Vec2 from, Vec2 target)
@@ -222,7 +232,8 @@ static Vec2 steer(const Game *g, Vec2 target, bool attack)
     if (attack && len(sub(pos, target)) > 1.55f && clear_charge(g, pos, target))
         return unit(sub(target, pos));
 
-    enum { SIDES = 12, MAX_NODES = 1 + (OBSTACLE_COUNT + 2) * SIDES };
+    enum { SIDES = 12, APPROACH_SIDES = 32, MAX_NODES = 1 + OBSTACLE_COUNT * SIDES + 3 * APPROACH_SIDES };
+    static const float approach_radii[] = {1.63f, 1.85f, 2.35f};
     Vec2 nodes[MAX_NODES];
     float costs[MAX_NODES];
     int first[MAX_NODES];
@@ -240,10 +251,11 @@ static Vec2 steer(const Game *g, Vec2 target, bool attack)
     }
     int goal_start = count;
     if (attack) {
-        for (int ring = 0; ring < 2; ++ring) {
-            for (int j = 0; j < SIDES; ++j) {
-                float angle = 6.2831853f * j / SIDES;
-                Vec2 p = add(target, scale((Vec2){cosf(angle), sinf(angle)}, ring == 0 ? 1.75f : 2.35f));
+        for (int j = 0; j < APPROACH_SIDES; ++j) {
+            float angle = 6.2831853f * j / APPROACH_SIDES;
+            Vec2 direction = {cosf(angle), sinf(angle)};
+            for (int ring = 0; ring < 3; ++ring) {
+                Vec2 p = add(target, scale(direction, approach_radii[ring]));
                 if (inside_arena(p) && route_clear(g, p, p, .10f) && clear_charge(g, p, target))
                     nodes[count++] = p;
             }
@@ -304,7 +316,7 @@ static void player_intent(Game *g, GameInput input)
     }
     if (g->eat_slot != slot) g->eat_progress = 0;
     g->eat_slot = slot;
-    g->eat_progress += GAME_STEP / eat_duration[g->food[slot].kind];
+    g->eat_progress += eat_step(g->food[slot].kind, g->weight);
     Vec2 to_food = unit(sub(g->food[slot].pos, p->pos));
     if (len(to_food) > 0) p->face = to_food;
     if (g->eat_progress >= 1) {
@@ -317,6 +329,7 @@ static void boss_recover(Game *g, float seconds)
 {
     g->boss_mode = BOSS_RECOVER;
     g->boss_timer = seconds;
+    g->boss_eat_progress = 0;
     g->boss.dash = 0;
 }
 
@@ -355,7 +368,7 @@ static void boss_intent(Game *g)
         }
         break;
     case BOSS_DASH:
-        if (g->boss_timer <= 0) boss_recover(g, lerp(.72f, 1.03f, growth_fraction(g->weight)));
+        if (g->boss_timer <= 0) boss_recover(g, lerp(.62f, .88f, growth_fraction(g->weight)));
         else {
             accelerate_charge(b, boss_motion);
             return;
@@ -364,21 +377,23 @@ static void boss_intent(Game *g)
     case BOSS_RECOVER:
         if (g->boss_timer <= 0) {
             g->boss_mode = BOSS_PRESS;
-            g->boss_cooldown = lerp(.32f, .65f, growth_fraction(g->weight));
+            g->boss_cooldown = lerp(.28f, .55f, growth_fraction(g->weight));
         }
         break;
     case BOSS_EAT:
-        if (g->boss_slot < 0 || !g->food[g->boss_slot].ripe) g->boss_mode = BOSS_PRESS;
-        else if (g->boss_timer <= 0) {
+        if (g->boss_slot >= 0 && g->food[g->boss_slot].ripe) {
+            g->boss_eat_progress += eat_step(g->food[g->boss_slot].kind, g->boss_weight);
+            if (g->boss_eat_progress < 1) break;
             take_food(g, g->boss_slot, false);
-            g->boss_mode = BOSS_PRESS;
             g->boss_cooldown = .35f;
         }
+        g->boss_mode = BOSS_PRESS;
+        g->boss_eat_progress = 0;
         break;
     case BOSS_FORAGE:
     case BOSS_PRESS: {
         int slot = b->energy < (heavy ? 28.0f : 52.0f) ? nearest_food(g, b->pos, 20) : -1;
-        bool charge = g->boss_cooldown <= 0 && b->energy >= 26 && distance < 4.35f && distance > 1.55f &&
+        bool charge = g->boss_cooldown <= 0 && b->energy >= DASH_COST + 2 && distance < BOSS_CHARGE_RANGE && distance > 1.55f &&
             clear_charge(g, b->pos, g->player.pos);
         if (charge && (slot < 0 || distance < 2.3f)) {
             g->boss_mode = BOSS_AIM;
@@ -390,11 +405,11 @@ static void boss_intent(Game *g)
             Vec2 target = g->food[slot].pos;
             if (len(sub(target, b->pos)) < .75f) {
                 g->boss_mode = BOSS_EAT;
-                g->boss_timer = .76f;
-            } else desired = scale(steer(g, target, false), 3.05f);
+                g->boss_eat_progress = 0;
+            } else desired = scale(steer(g, target, false), 3.60f);
         } else {
             g->boss_mode = BOSS_PRESS;
-            desired = scale(steer(g, g->player.pos, true), heavy ? 3.45f : 3.6f);
+            desired = scale(steer(g, g->player.pos, true), heavy ? 4.10f : 4.30f);
         }
         if (len(desired) > .01f) b->face = unit(desired);
         break;
@@ -403,22 +418,18 @@ static void boss_intent(Game *g)
     steer_velocity(b, desired, boss_motion);
 }
 
-static float edge_limited_step(float pos, float delta, float edge)
-{
-    return delta >= 0 ? fminf(delta, fmaxf(0, edge - pos))
-                      : fmaxf(delta, fminf(0, -edge - pos));
-}
-
 static bool move_pig(const Game *g, Pig *pig, float radius)
 {
-    Vec2 step = scale(pig->drive, GAME_STEP);
-    Vec2 allowed = {
-        edge_limited_step(pig->pos.x, step.x, ARENA_X - .25f),
-        edge_limited_step(pig->pos.y, step.y, ARENA_Y - .25f)
-    };
-    if (allowed.x != step.x) pig->drive.x = 0;
-    if (allowed.y != step.y) pig->drive.y = 0;
-    pig->pos = add(pig->pos, add(allowed, scale(pig->shove, GAME_STEP)));
+    const float edge = ARENA_RADIUS - .25f;
+    float limit2 = fmaxf(edge * edge, dot(pig->pos, pig->pos));
+    Vec2 next = add(pig->pos, scale(pig->drive, GAME_STEP));
+    float next2 = dot(next, next);
+    if (next2 > limit2) {
+        Vec2 normal = scale(next, 1 / sqrtf(next2));
+        next = scale(normal, sqrtf(limit2));
+        pig->drive = sub(pig->drive, scale(normal, fmaxf(0, dot(normal, pig->drive))));
+    }
+    pig->pos = add(next, scale(pig->shove, GAME_STEP));
     pig->shove = approach(pig->shove, (Vec2){0}, 19 * GAME_STEP);
     bool crash = false;
     for (int i = 0; i < OBSTACLE_COUNT; ++i) {
@@ -440,10 +451,18 @@ static bool move_pig(const Game *g, Pig *pig, float radius)
 static float impact_damage(float strength, float attacker_weight, float defender_weight)
 {
     float advantage = fmaxf(0, 1 - defender_weight / attacker_weight);
-    return 4 + strength * (3.6f + 2.4f * advantage);
+    return 1.10f * (4 + strength * (3.6f + 2.4f * advantage));
 }
 
-static void player_hit(Game *g, Vec2 dir, float strength)
+static float charge_damage(float strength, float head_on_strength, float attacker_weight, float defender_weight)
+{
+    float damage = impact_damage(strength, attacker_weight, defender_weight);
+    if (head_on_strength > 0)
+        damage = fmaxf(damage, .5f * impact_damage(head_on_strength, attacker_weight, defender_weight));
+    return damage;
+}
+
+static void player_hit(Game *g, Vec2 dir, float strength, float head_on_strength)
 {
     Pig *p = &g->player;
     ++g->hits;
@@ -452,27 +471,27 @@ static void player_hit(Game *g, Vec2 dir, float strength)
     p->stun = .36f;
     p->hit = .23f;
     p->dash = 0;
-    p->energy = fmaxf(0, p->energy - impact_damage(strength, g->boss_weight, g->weight));
+    p->energy = fmaxf(0, p->energy - charge_damage(strength, head_on_strength, g->boss_weight, g->weight));
     if (p->energy <= 0) { g->phase = GAME_LOST; g->end = END_EXHAUSTED; }
     clear_eating(g);
     bool spilled = g->pending > 0;
-    g->pending = g->digest = 0;
+    g->pending = 0;
     signal_event(g, spilled ? EVENT_SPILLED : EVENT_HIT, 1.65f);
 }
 
-static void boss_hit(Game *g, Vec2 dir, float strength)
+static void boss_hit(Game *g, Vec2 dir, float strength, float head_on_strength)
 {
     Pig *b = &g->boss;
     b->drive = sub(b->drive, scale(dir, fminf(0, dot(b->drive, dir))));
     b->shove = scale(dir, strength);
     b->stun = .36f;
     b->hit = .25f;
-    b->energy = fmaxf(0, b->energy - impact_damage(strength, g->weight, g->boss_weight));
+    b->energy = fmaxf(0, b->energy - charge_damage(strength, head_on_strength, g->weight, g->boss_weight));
     if (g->duel && b->energy <= 0) {
         g->phase = g->phase == GAME_LOST ? GAME_DRAW : GAME_WON;
         g->end = END_EXHAUSTED;
     }
-    g->boss_pending = g->boss_digest = 0;
+    g->boss_pending = 0;
     boss_recover(g, .92f);
 }
 
@@ -505,13 +524,15 @@ static void clash(Game *g)
     float player_speed = charge_contact(p, dir, distance, contact);
     float boss_speed = charge_contact(b, scale(dir, -1), distance, contact);
     float player_momentum = player_speed * mass_ratio;
-    float boss_strength = boss_speed * .95f / sqrtf(mass_ratio);
+    float player_strength = player_momentum * charge_impact_scale;
+    float boss_factor = charge_impact_scale * .95f / sqrtf(mass_ratio);
+    float boss_strength = boss_speed * boss_factor;
     bool counter = player_speed > 3 && player_momentum >= boss_speed * (duel ? 1.12f : .71f);
     bool mutual = duel && player_speed > 3 && boss_speed > 3 &&
         player_momentum >= boss_speed * .88f && player_momentum <= boss_speed * 1.12f;
     if (mutual) {
-        player_hit(g, scale(dir, -1), boss_strength * .60f);
-        boss_hit(g, dir, player_momentum * .60f);
+        player_hit(g, scale(dir, -1), boss_strength * .60f, 0);
+        boss_hit(g, dir, player_strength * .60f, 0);
         signal_event(g, EVENT_CLASH, 1.5f);
     } else if (boss_speed > 3 && counter && !duel && growth_fraction(g->weight) >= .55f) {
         p->dash = 0;
@@ -521,13 +542,14 @@ static void clash(Game *g)
         p->hit = .15f;
         p->energy = fmaxf(0, p->energy - impact_damage(boss_strength * .45f, g->boss_weight, g->weight));
         if (p->energy <= 0) { g->phase = GAME_LOST; g->end = END_EXHAUSTED; }
-        boss_hit(g, dir, player_momentum * .65f);
+        boss_hit(g, dir, player_strength * .65f, 0);
         signal_event(g, EVENT_CLASH, 1.5f);
     } else if (boss_speed > 0 && !(duel && counter)) {
-        player_hit(g, scale(dir, -1), boss_strength);
-        boss_recover(g, lerp(.62f, .83f, growth_fraction(g->weight)));
+        player_hit(g, scale(dir, -1), boss_strength, len(b->drive) * boss_factor);
+        boss_recover(g, lerp(.54f, .73f, growth_fraction(g->weight)));
     } else if (player_speed > 0) {
-        boss_hit(g, dir, player_momentum * (duel ? lerp(.84f, 1.38f, growth_fraction(g->weight)) : .84f));
+        float follow_through = duel ? lerp(.84f, 1.38f, growth_fraction(g->weight)) : .84f;
+        boss_hit(g, dir, player_strength * follow_through, len(p->drive) * mass_ratio * charge_impact_scale * follow_through);
         p->dash = 0;
         p->drive = scale(p->drive, .24f);
         signal_event(g, EVENT_RIVAL_HIT, 1.15f);
@@ -545,6 +567,15 @@ static void recover_energy(Pig *pig, float *weight, float minimum, float rate, b
     if (gain <= 0) return;
     pig->energy = fminf(FULL_ENERGY, pig->energy + gain);
     *weight = fmaxf(minimum, *weight - gain * RECOVERY_WEIGHT_COST);
+}
+
+static bool digest_food(float *weight, float *pending, float limit)
+{
+    if (*pending <= 0) return false;
+    float target = fminf(limit, *weight + *pending);
+    *weight = fminf(target, *weight + DIGEST_RATE * GAME_STEP);
+    *pending = target - *weight;
+    return *pending <= 0;
 }
 
 void game_step(Game *g, GameInput input)
@@ -577,31 +608,25 @@ void game_step(Game *g, GameInput input)
     recover_energy(p, &g->weight, PLAYER_MIN_WEIGHT, 1.6f,
         !input.dash && dot(input.move, input.move) == 0 && dot(p->drive, p->drive) == 0 && dot(p->shove, p->shove) == 0);
     recover_energy(b, &g->boss_weight, BOSS_MIN_WEIGHT, 3.1f, g->boss_mode != BOSS_DASH);
-    if (g->boss_pending > 0) {
-        g->boss_digest = tick(g->boss_digest);
-        if (g->boss_digest <= 0) {
-            g->boss_weight = fminf(BOSS_MAX_WEIGHT, g->boss_weight + g->boss_pending);
-            g->boss_pending = 0;
-        }
+    digest_food(&g->boss_weight, &g->boss_pending, BOSS_MAX_WEIGHT);
+    if (digest_food(&g->weight, &g->pending, GOAL_WEIGHT)) {
+        bool unlocked = !g->duel && g->weight >= GOAL_WEIGHT;
+        if (unlocked) g->duel = true;
+        signal_event(g, unlocked ? EVENT_200 : EVENT_GREW, unlocked ? 4.5f : 1.8f);
     }
-    if (g->pending > 0) {
-        g->digest = tick(g->digest);
-        if (g->digest <= 0) {
-            g->weight = fminf(GOAL_WEIGHT, g->weight + g->pending);
-            g->pending = 0;
-            bool unlocked = !g->duel && g->weight >= GOAL_WEIGHT;
-            if (unlocked) g->duel = true;
-            signal_event(g, unlocked ? EVENT_200 : EVENT_GREW, unlocked ? 4.5f : 1.8f);
-        }
-    }
-    bool player_out = fabsf(p->pos.x) > ARENA_X + .32f || fabsf(p->pos.y) > ARENA_Y + .32f;
-    bool boss_out = g->duel && (fabsf(b->pos.x) > ARENA_X + .32f || fabsf(b->pos.y) > ARENA_Y + .32f);
+    const float edge2 = ARENA_RADIUS * ARENA_RADIUS;
+    bool player_out = dot(p->pos, p->pos) > edge2;
+    bool boss_out = g->duel && dot(b->pos, b->pos) > edge2;
     if (player_out || boss_out) {
         g->phase = player_out ? (boss_out ? GAME_DRAW : GAME_LOST) : GAME_WON;
         g->end = END_RING_OUT;
+        return;
     }
     if (!g->duel) {
-        b->pos.x = clamp(b->pos.x, -ARENA_X + .13f, ARENA_X - .13f);
-        b->pos.y = clamp(b->pos.y, -ARENA_Y + .13f, ARENA_Y - .13f);
+        const float edge = ARENA_RADIUS - .13f;
+        float distance = len(b->pos);
+        if (distance > edge) b->pos = scale(b->pos, edge / distance);
     }
+    if (game_in_outer_ring(p->pos)) g->weight = fmaxf(PLAYER_MIN_WEIGHT, g->weight - OUTER_WEIGHT_LOSS * GAME_STEP);
+    if (game_in_outer_ring(b->pos)) g->boss_weight = fmaxf(BOSS_MIN_WEIGHT, g->boss_weight - OUTER_WEIGHT_LOSS * GAME_STEP);
 }

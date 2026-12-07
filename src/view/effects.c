@@ -46,7 +46,7 @@ static void step_boar(SceneEffects *fx, const Pig *p, int i, float mass, float r
     bool braking = p->dash <= 0 && p->stun <= 0 && fx->last_speed[i] > 1.7f && fx->last_speed[i]-v > .11f;
     float angle = atan2f(pose->facing.y,pose->facing.x), target = atan2f(p->face.y,p->face.x);
     float turn = remainderf(target-angle,TAU);
-    angle += approach(0,turn,(i == 1 ? 12.0f : 23-10*mass)*GAME_STEP);
+    angle += approach(0,turn,(i == 1 ? 15.0f : 28-12*mass)*GAME_STEP);
     pose->facing = (Vec2){cosf(angle),sinf(angle)};
     pose->stride = fmodf(pose->stride+v*GAME_STEP*TAU/(.52f+.42f*mass),TAU);
     pose->effort = approach(pose->effort,sat(v/4),7.5f*GAME_STEP);

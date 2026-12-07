@@ -341,13 +341,12 @@ static int draw_smoke_test(SDL_Renderer *r, SDL_Texture *target, SDL_Texture *gr
         view_step(&s, GAME_STEP);
     }
     Game sample = s.game;
-    sample.pending = 13;
-    sample.digest = 3;
+    sample.pending = 13.5f;
     sample.player.energy = 14;
     sample.boss_pending = 10;
-    sample.boss_digest = 4;
     sample.boss_mode = BOSS_EAT;
     sample.eat_slot = 0;
+    scene_draw(r, ground, &sample, &s.effects, &s.view, false, SCENE_EN);
     scene_draw(r, ground, &sample, &s.effects, &s.view, true, SCENE_ZH);
     sample.event_time = 1;
     for (int i = EVENT_ATE; i <= EVENT_CLASH; ++i) {
@@ -360,7 +359,11 @@ static int draw_smoke_test(SDL_Renderer *r, SDL_Texture *target, SDL_Texture *gr
     sample.pending = sample.boss_pending = 0;
     sample.phase = GAME_RUNNING;
     sample.event = EVENT_RIVAL_HIT;
+    const float band = (INNER_RADIUS + ARENA_RADIUS) * .5f;
+    sample.player.pos = (Vec2){-band, 0};
+    sample.boss.pos = (Vec2){band, 0};
     ui_draw(r, &sample, &s.view, false, SCENE_ZH);
+    ui_draw(r, &sample, &s.view, false, SCENE_EN);
     for (int phase = GAME_WON; phase <= GAME_DRAW; ++phase) {
         sample.phase = (GamePhase)phase;
         for (int end = END_EXHAUSTED; end <= END_RING_OUT; ++end) {

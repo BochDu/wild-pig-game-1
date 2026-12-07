@@ -173,7 +173,7 @@ void ui_marker(SDL_Renderer *r, int x, int y, const char *label, SDL_Color accen
     if (progress >= 0) meter(r, x - width / 2, y + 23, width, 3, progress, accent);
 }
 
-static void pig_card(SDL_Renderer *r, int x, int y, const Game *g, bool boss, SceneLanguage l)
+static void pig_card(SDL_Renderer *r, int x, int y, const Game *g, bool boss, SceneLanguage l, const char *ring_rule)
 {
     char buf[96];
     const int left = x + 17, bar = 288, right = left + bar;
@@ -182,8 +182,8 @@ static void pig_card(SDL_Renderer *r, int x, int y, const Game *g, bool boss, Sc
     const float weight = boss ? g->boss_weight : g->weight;
     const float max_weight = boss ? BOSS_MAX_WEIGHT : GOAL_WEIGHT;
     const float pending = boss ? g->boss_pending : g->pending;
-    const float digest = boss ? g->boss_digest : g->digest;
-    card(r, x, y + 22, 322, 132, accent);
+    const bool outer = g->phase == GAME_RUNNING && game_in_outer_ring(pig->pos);
+    card(r, x, y + 22, 322, 154, accent);
     text(r, left, y + 32, boss ? tr(l,"对手","RIVAL") : tr(l,"主角","PLAYER"), 2, accent);
     if (!boss) {
         bool ready = pig->energy >= DASH_COST;
@@ -199,11 +199,7 @@ static void pig_card(SDL_Renderer *r, int x, int y, const Game *g, bool boss, Sc
     if (pending > 0) {
         int filled = (int)(bar * fminf(1, weight / max_weight));
         int total = (int)(bar * fminf(1, (weight + pending) / max_weight));
-        int w = total - filled;
-        if (w > 0) {
-            rect(r, left + filled, y + 77, w, 7, (SDL_Color){118, 147, 85, 255});
-            rect(r, left + filled, y + 77, (int)(w * (1 - fminf(1, fmaxf(0, digest / DIGEST_TIME)))), 7, green);
-        }
+        if (total > filled) rect(r, left + filled, y + 77, total - filled, 7, green);
     }
 
     text(r, left, y + 93, tr(l,"体力","STAMINA"), 2, muted);
@@ -215,27 +211,34 @@ static void pig_card(SDL_Renderer *r, int x, int y, const Game *g, bool boss, Sc
 
     if (pig->energy <= 0) text(r, left, y + 129, tr(l,"体力耗尽","NO STAMINA"), 2, red);
     else if (pending > 0) {
-        snprintf(buf, sizeof buf, tr(l,"%d 秒后增重 %d 斤","%d S TO GAIN %d JIN"), (int)ceilf(digest), (int)pending);
+        snprintf(buf, sizeof buf, tr(l,"+%.1f 斤 / 每秒增 %.0f 斤","+%.1f JIN / %.0f PER S"), pending, DIGEST_RATE);
         text(r, left, y + 129, buf, 2, green);
     } else if (!boss && pig->energy < DASH_COST) text(r, left, y + 129, tr(l,"找点吃的","FIND FOOD"), 2, red);
     else if (g->duel) text(r, left, y + 129, tr(l,"决胜中","FINAL DUEL"), 2, accent);
     else if (weight >= max_weight) text(r, left, y + 129, tr(l,"体重已达上限","AT MAX WEIGHT"), 2, accent);
     else text(r, left, y + 129, boss ? tr(l,"抢食 / 长肉","EAT / GROW") : tr(l,"抢食 / 闪躲 / 长肉","EAT / DODGE / GROW"), 2, muted);
+
+    if (outer) {
+        rect(r, left, y + 149, bar, 21, (SDL_Color){79, 43, 37, 255});
+        centered(r, (left + right) / 2, y + 153, ring_rule, 2, red);
+    }
 }
 
 static void draw_hud(SDL_Renderer *r, const Game *g, int y, SceneLanguage l)
 {
-    char buf[96];
-    pig_card(r, 28, y, g, false, l);
-    pig_card(r, VIEW_WIDTH - 350, y, g, true, l);
+    char buf[96], ring_rule[96];
+    snprintf(ring_rule, sizeof ring_rule, tr(l,"外圈：每秒减 %.0f 斤","OUTER RING: -%.0f JIN / S"), OUTER_WEIGHT_LOSS);
+    pig_card(r, 28, y, g, false, l, ring_rule);
+    pig_card(r, VIEW_WIDTH - 350, y, g, true, l, ring_rule);
 
     const char *goal = g->duel ? tr(l,"决胜：力竭或出场","DUEL: KO OR RING OUT") : tr(l,"长到 200 斤","GROW TO 200 JIN");
-    centered(r, 640, y + 28, tr(l,"老树林","THE OLD GROVE"), 2, muted);
-    centered(r, 640, y + 52, goal, 3, gold);
+    centered(r, 640, y + 15, tr(l,"老树林","THE OLD GROVE"), 2, muted);
+    centered(r, 640, y + 33, goal, 3, gold);
     int seconds = (int)g->time;
     snprintf(buf, sizeof buf, "%02d:%02d", seconds / 60, seconds % 60);
-    centered(r, 640, y + 82, buf, 2, muted);
-    centered(r, 640, y + 108, tr(l,"停稳回体力：4 点减 1 斤","REST: 4 STAMINA COSTS 1 JIN"), 2, muted);
+    centered(r, 640, y + 60, buf, 2, muted);
+    centered(r, 640, y + 78, tr(l,"停稳回体力：4 点减 1 斤","REST: 4 STAMINA COSTS 1 JIN"), 2, muted);
+    centered(r, 640, y + 96, ring_rule, 2, copper);
 }
 
 static void controls(SDL_Renderer *r, int y, SceneLanguage l)
@@ -265,14 +268,14 @@ static void message(SDL_Renderer *r, const Game *g, SceneLanguage l)
 {
     const char *lines[] = {
         "", tr(l,"吃到了！先躲开。","MEAL SECURED. KEEP MOVING!"), tr(l,"长肉了！现在更站得住。","HEAVIER. HOLD YOUR GROUND."),
-        tr(l,"被撞了！看地上的冲锋预警。","HIT! WATCH THE CHARGE LINE."), tr(l,"吃的丢了，体重没掉。","MEAL LOST. WEIGHT KEPT."),
+        tr(l,"被撞了！看地上的冲锋预警。","HIT! WATCH THE CHARGE LINE."), tr(l,"吃的丢了！","MEAL LOST!"),
         g->duel ? tr(l,"顶中了！继续消耗对手体力。","GOOD HIT! DRAIN THE RIVAL'S STAMINA.") : tr(l,"顶中了！试着把它往边缘赶。","GOOD HIT! AIM FOR THE EDGE."),
         tr(l,"200 斤了！决胜开始。","200 JIN! FINAL DUEL BEGINS."),
         tr(l,"体力不够。","NOT ENOUGH STAMINA."), tr(l,"顶了个平手！","EVEN CLASH! YOU HELD YOUR GROUND.")
     };
     if (g->event_time <= 0 || g->event == EVENT_NONE) return;
     SDL_Color tone = g->event == EVENT_HIT || g->event == EVENT_SPILLED || g->event == EVENT_DENIED ? red : gold;
-    ui_marker(r, 640, 612, lines[g->event], tone, -1);
+    ui_marker(r, 640, 640, lines[g->event], tone, -1);
 }
 
 static void menu(SDL_Renderer *r, const SceneView *view, float exit, SceneLanguage l)
@@ -285,7 +288,7 @@ static void menu(SDL_Renderer *r, const SceneView *view, float exit, SceneLangua
     rect(r, 507, top + 119, 266, 2, edge);
 
     card(r, 212, bottom, 856, 80, gold);
-    centered(r, 640, bottom + 5, tr(l,"从 55 斤开始，躲开大野猪，抢食长到 200 斤。","START AT 55 JIN. GROW TO 200."), 2, white);
+    centered(r, 640, bottom + 5, tr(l,"从 55 斤长到 200 斤。体型越大，吃得越快。","GROW FROM 55 TO 200 JIN. BIGGER BOARS EAT FASTER."), 2, white);
     centered(r, 640, bottom + 24, tr(l,"决胜时耗尽对手体力或把它顶出场。","WIN THE DUEL BY KO OR RING OUT."), 2, muted);
     const char *key = tr(l,"ENTER 或移动键 / 开始","ENTER OR MOVE / START");
     int width = text_width(key, 2) + 48;
@@ -339,7 +342,7 @@ void ui_draw(SDL_Renderer *r, const Game *g, const SceneView *view, bool paused,
     float exit = g->phase == GAME_RUNNING && !paused ? 1 - view->intro_remaining / SCENE_INTRO_TIME : 1;
     exit = fminf(1, fmaxf(0, exit));
     exit = exit * exit * (3 - 2 * exit);
-    draw_hud(r, g, (int)lroundf(-160 * (1 - exit)), l);
+    draw_hud(r, g, (int)lroundf(-182 * (1 - exit)), l);
     if (exit < 1) menu(r, view, exit, l);
     message(r, g, l);
     rect(r, 0, 670, VIEW_WIDTH, 50, (SDL_Color){17, 29, 24, exit < 1 ? 255 : 245});

@@ -10,7 +10,7 @@
 #define RGBA(r,g,b,a) ((SDL_Color){r,g,b,a})
 
 typedef SDL_FPoint Point;
-enum { BATCH_VERTICES=1024, BATCH_INDICES=3072, OVAL_MAX_SEGMENTS=40 };
+enum { BATCH_VERTICES=1024, BATCH_INDICES=3072, OVAL_MAX_SEGMENTS=40, ARENA_SEGMENTS=96 };
 typedef struct {
     SDL_Renderer *renderer;
     SDL_Vertex vertices[BATCH_VERTICES];
@@ -19,8 +19,6 @@ typedef struct {
 } GeometryBatch;
 typedef enum { ITEM_TREE, ITEM_ROCK, ITEM_FOOD, ITEM_PLAYER, ITEM_BOSS, ITEM_DEBRIS } ItemKind;
 typedef struct { Vec2 pos; ItemKind kind; int index; float size; } Item;
-
-static const Vec2 corners[] = {{-ARENA_X,-ARENA_Y},{ARENA_X,-ARENA_Y},{ARENA_X,ARENA_Y},{-ARENA_X,ARENA_Y}};
 
 Point scene_project(Vec2 p, float h)
 {
@@ -110,8 +108,8 @@ static void batch_line(GeometryBatch *batch,Point a,Point b,SDL_Color c)
 
 static const Point *circle(int segments)
 {
-    static const int sizes[]={12,24,32,OVAL_MAX_SEGMENTS};
-    static Point points[SDL_arraysize(sizes)][OVAL_MAX_SEGMENTS+1];
+    static const int sizes[]={12,24,32,OVAL_MAX_SEGMENTS,ARENA_SEGMENTS};
+    static Point points[SDL_arraysize(sizes)][ARENA_SEGMENTS+1];
     static bool ready;
     if (!ready) {
         for (unsigned k=0;k<SDL_arraysize(sizes);++k) for (int i=0;i<=sizes[k];++i) {
@@ -120,7 +118,7 @@ static const Point *circle(int segments)
         }
         ready=true;
     }
-    return points[segments==12?0:segments==24?1:segments==32?2:3];
+    return points[segments==12?0:segments==24?1:segments==32?2:segments==OVAL_MAX_SEGMENTS?3:4];
 }
 
 static void oval(GeometryBatch *batch,float x,float y,float a,float b,float angle,SDL_Color middle,SDL_Color rim)
@@ -156,20 +154,63 @@ static void grass(GeometryBatch *batch, Point p, float size, unsigned seed, SDL_
     }
 }
 
-static void border_draw(GeometryBatch *batch, bool goal)
+static int arena_faces(int *indices,int rows,bool disk)
 {
-    SDL_Color tint = goal ? RGBA(255,206,121,230) : RGBA(232,202,147,167);
-    for (int i=0;i<4;++i) {
-        Point a=scene_project(corners[i],0), b=scene_project(corners[(i+1)%4],0);
-        batch_line(batch,(Point){a.x,a.y+1},(Point){b.x,b.y+1},RGBA(39,38,32,167));
-        line(batch->renderer,a,b,tint);
-        if (i==0) continue;
-        for (int j=1;j<16;++j) {
-            float t=j/16.0f;
-            Point p={a.x+(b.x-a.x)*t,a.y+(b.y-a.y)*t};
-            oval(batch,p.x,p.y,2.9f,1.7f,0,tint,RGBA(231,207,156,0));
+    int count=0;
+    for (int j=0;j<rows-1;++j) for (int i=0;i<ARENA_SEGMENTS;++i) {
+        int a=j*ARENA_SEGMENTS+i,b=j*ARENA_SEGMENTS+(i+1)%ARENA_SEGMENTS;
+        if (!disk || j!=0) {
+            indices[count++]=a; indices[count++]=b; indices[count++]=b+ARENA_SEGMENTS;
         }
+        indices[count++]=a; indices[count++]=b+ARENA_SEGMENTS; indices[count++]=a+ARENA_SEGMENTS;
     }
+    return count;
+}
+
+static void arena_border(SDL_Renderer *r,float radius,float half_width,SDL_Color rim,SDL_Color tint)
+{
+    enum { ROWS=4 };
+    const Point *unit=circle(ARENA_SEGMENTS);
+    const float offsets[]={-half_width-.036f,-half_width,half_width,half_width+.036f};
+    SDL_Vertex mesh[ROWS*ARENA_SEGMENTS];
+    int tris[(ROWS-1)*ARENA_SEGMENTS*6];
+    for (int j=0;j<ROWS;++j) for (int i=0;i<ARENA_SEGMENTS;++i) {
+        float d=radius+offsets[j];
+        Point p=scene_project((Vec2){d*unit[i].x,d*unit[i].y},0);
+        mesh[j*ARENA_SEGMENTS+i]=(SDL_Vertex){p,j==0 || j==ROWS-1?rim:tint,{0,0}};
+    }
+    int count=arena_faces(tris,ROWS,false);
+    SDL_RenderGeometry(r,NULL,mesh,SDL_arraysize(mesh),tris,count);
+}
+
+static void border_draw(SDL_Renderer *r,bool duel)
+{
+    arena_border(r,INNER_RADIUS,.029f,RGB(91,62,37),duel?RGB(255,234,176):RGB(240,209,148));
+    arena_border(r,ARENA_RADIUS,.052f,RGB(91,42,32),duel?RGB(255,137,103):RGB(241,171,106));
+}
+
+static void arena_terrain(SDL_Renderer *r,bool outer)
+{
+    enum { MAX_ROWS=16 };
+    int rows=outer?6:MAX_ROWS;
+    const Point *unit=circle(ARENA_SEGMENTS);
+    SDL_Vertex mesh[MAX_ROWS*ARENA_SEGMENTS];
+    int tris[(MAX_ROWS-1)*ARENA_SEGMENTS*6];
+    for (int j=0;j<rows;++j) for (int i=0;i<ARENA_SEGMENTS;++i) {
+        float t=(float)j/(rows-1);
+        float d=outer?INNER_RADIUS+(ARENA_RADIUS-INNER_RADIUS)*t:INNER_RADIUS*t;
+        Vec2 pos={d*unit[i].x,d*unit[i].y};
+        float u=.5f+pos.x/(2*ARENA_RADIUS),v=.5f+pos.y/(2*ARENA_RADIUS);
+        float sun=1-sat(hypotf((u-.36f)*1.46f,(v-.34f)*1.28f));
+        float grain=.5f+(noise((unsigned)(j*ARENA_SEGMENTS+i)+1190)-.5f)*sat(d/2.0f);
+        float terrain=sat(.08f+.56f*sun+.17f*cosf(u*12+v*7)*sinf(v*19-u*3)+.18f*grain);
+        SDL_Color c;
+        if (outer) c=mix(mix(RGB(116,66,45),RGB(188,116,66),terrain),RGB(104,57,40),t*.32f);
+        else c=mix(mix(RGB(78,72,50),RGB(175,153,103),terrain),RGB(83,101,62),t*.26f);
+        mesh[j*ARENA_SEGMENTS+i]=(SDL_Vertex){scene_project(pos,0),c,{0,0}};
+    }
+    int count=arena_faces(tris,rows,!outer);
+    SDL_RenderGeometry(r,NULL,mesh,rows*ARENA_SEGMENTS,tris,count);
 }
 
 static void floor_draw(GeometryBatch *batch)
@@ -194,32 +235,17 @@ static void floor_draw(GeometryBatch *batch)
         if (i%5==0) grass(batch,(Point){x,y},s*.73f,n,RGB(65,104,69));
         else leaf(batch,(Point){x,y},2.5f*s,noise(n+3)*TAU,RGBA(127,153,91,128),RGBA(52,94,65,134));
     }
-    enum { COLS=45, ROWS=28 };
-    SDL_Vertex mesh[COLS*ROWS];
-    int tris[(COLS-1)*(ROWS-1)*6], count=0;
-    for (int y=0;y<ROWS;++y) for (int x=0;x<COLS;++x) {
-        int i=y*COLS+x;
-        float u=(float)x/(COLS-1),v=(float)y/(ROWS-1);
-        Point p=scene_project((Vec2){(2*u-1)*ARENA_X,(2*v-1)*ARENA_Y},0);
-        float sun=1-sat(hypotf((u-.36f)*1.46f,(v-.34f)*1.28f));
-        float terrain=sat(.08f+.56f*sun+.17f*cosf(u*12+v*7)*sinf(v*19-u*3)+.18f*noise((unsigned)i+1190));
-        float moss=sat(.20f-fminf(fminf(u,1-u),fminf(v,1-v)))*2.55f;
-        SDL_Color c=mix(mix(RGB(75,67,49),RGB(175,145,100),terrain),RGB(70,91,58),moss);
-        mesh[i]=(SDL_Vertex){p,c,{0,0}};
-        if (x+1<COLS && y+1<ROWS) {
-            tris[count++]=i; tris[count++]=i+1; tris[count++]=i+COLS+1;
-            tris[count++]=i; tris[count++]=i+COLS+1; tris[count++]=i+COLS;
-        }
-    }
     batch_flush(batch);
-    SDL_RenderGeometry(r,NULL,mesh,COLS*ROWS,tris,count);
+    arena_terrain(r,false);
+    arena_terrain(r,true);
     for (unsigned i=0;i<1150;++i) {
         unsigned n=i*5+3600;
-        float x=(noise(n)*2-1)*(ARENA_X-.12f),y=(noise(n+1)*2-1)*(ARENA_Y-.14f);
-        Point p=scene_project((Vec2){x,y},0);
+        float d=(ARENA_RADIUS-.14f)*sqrtf(noise(n)),theta=TAU*noise(n+1);
+        Point p=scene_project((Vec2){d*cosf(theta),d*sinf(theta)},0);
         float s=noise(n+2);
-        if (i%48==0) oval(batch,p.x,p.y,26+s*48,9+s*11,-.26f,RGBA(217,179,107,52),RGBA(217,179,107,0));
-        else if (i%61==0 || ((fabsf(x)>7.5f || fabsf(y)>4.68f) && i%5==0))
+        if (i%48==0 && d<INNER_RADIUS-1.60f)
+            oval(batch,p.x,p.y,26+s*48,9+s*11,-.26f,RGBA(217,179,107,52),RGBA(217,179,107,0));
+        else if ((i%61==0 && d<INNER_RADIUS-.50f) || (d>ARENA_RADIUS-.54f && i%5==0))
             grass(batch,p,.35f+s*.38f,n,RGB(95,110,66));
         else if (i%7==0) leaf(batch,p,1.8f+s*2.8f,s*TAU,RGBA(184,146,80,176),RGBA(106,80,50,158));
         else batch_line(batch,p,(Point){p.x+.5f+s*3.6f,p.y+s-.2f},i%2==0?RGBA(50,47,33,65):RGBA(218,185,122,68));
@@ -336,7 +362,7 @@ static void telegraph(SDL_Renderer *r,const Game *g)
 {
     if (g->boss_mode!=BOSS_AIM && g->boss_mode!=BOSS_DASH) return;
     Vec2 v=g->boss.face,p=g->boss.pos;
-    float reach=g->boss_mode==BOSS_AIM?4.3f:fminf(4.3f,9.5f*g->boss_timer+.46f);
+    float reach=g->boss_mode==BOSS_AIM?BOSS_CHARGE_RANGE:fminf(BOSS_CHARGE_RANGE,BOSS_CHARGE_SPEED*g->boss_timer+.46f);
     float radius=game_boss_radius(g)+CHARGE_GRAZE;
     Vec2 e={p.x+v.x*reach,p.y+v.y*reach},n={-v.y*radius,v.x*radius};
     Uint8 alpha=g->boss_mode==BOSS_AIM?(Uint8)(77+81*sat(1-g->boss_timer/AIM_TIME)):65;
@@ -364,8 +390,9 @@ static void pig_draw(GeometryBatch *batch,const Game *g,bool boss,SceneLanguage 
     float heading=atan2f(pose.facing.y*.7f,pose.facing.x);
     oval(batch,p.x+rx*.34f,p.y+ry*.24f,rx*1.72f,ry*.93f,.15f,RGBA(29,27,25,121),RGBA(29,27,25,0));
     oval(batch,p.x,p.y,rx*1.45f,ry*.70f,heading,RGBA(29,25,23,173),RGBA(29,25,23,0));
-    /* Ground markings match the collision circle and the HUD role colours. */
-    SDL_Color accent=boss?RGBA(224,143,105,205):RGBA(245,188,99,220);
+    /* Preserve the role shapes while matching the HUD's outer-ring warning. */
+    bool outer=g->phase==GAME_RUNNING && game_in_outer_ring(pig->pos);
+    SDL_Color accent=outer?RGB(255,124,101):boss?RGBA(224,143,105,205):RGBA(245,188,99,220);
     const Point *unit=circle(32);
     Point outline[33];
     for (int i=0;i<33;++i)
@@ -384,7 +411,7 @@ static void pig_draw(GeometryBatch *batch,const Game *g,bool boss,SceneLanguage 
     int x=(int)p.x,y=(int)(p.y-101*radius-24);
     bool zh=language==SCENE_ZH;
     if (boss && g->boss_mode==BOSS_AIM) ui_marker(r,x,y,zh?"要冲了！":"CHARGE!",RGB(255,157,107),1-g->boss_timer/AIM_TIME);
-    if (boss && g->boss_mode==BOSS_EAT) ui_marker(r,x,y,zh?"大野猪在吃":"RIVAL EATING",RGB(242,189,109),1-g->boss_timer/.76f);
+    if (boss && g->boss_mode==BOSS_EAT) ui_marker(r,x,y,zh?"大野猪在吃":"RIVAL EATING",RGB(242,189,109),g->boss_eat_progress);
     if (!boss && g->eat_slot>=0) ui_marker(r,x,y,zh?"进食中":"EATING",RGB(177,225,136),g->eat_progress);
 }
 
@@ -439,14 +466,14 @@ void scene_draw(SDL_Renderer *r,SDL_Texture *ground,const Game *g,const SceneEff
     const SceneView *view,bool paused,SceneLanguage language)
 {
     static const Item scenery[]={
-        {{-11.3f,-4.9f},ITEM_TREE,0,1.29f},{{-8.0f,-6.7f},ITEM_TREE,0,1.01f},
-        {{-4.9f,-6.4f},ITEM_TREE,0,.82f},{{-2.5f,-6.3f},ITEM_TREE,0,.76f},
+        {{-10.7f,-4.6f},ITEM_TREE,0,1.29f},{{-7.7f,-5.6f},ITEM_TREE,0,1.01f},
+        {{-4.9f,-6.0f},ITEM_TREE,0,.82f},{{-2.5f,-6.3f},ITEM_TREE,0,.76f},
         {{1.8f,-6.5f},ITEM_TREE,0,.86f},{{4.1f,-6.3f},ITEM_TREE,0,.82f},
-        {{7.6f,-6.35f},ITEM_TREE,0,1.11f},{{10.1f,-5.4f},ITEM_TREE,0,1.28f},
-        {{10.9f,1.35f},ITEM_TREE,0,1.20f},{{9.7f,3.6f},ITEM_ROCK,0,.84f},
-        {{-9.55f,2.7f},ITEM_ROCK,0,.82f},{{-10.85f,5.2f},ITEM_TREE,0,1.10f},
-        {{10.2f,6.35f},ITEM_TREE,0,1.16f},{{-6.4f,6.4f},ITEM_ROCK,0,.78f},
-        {{6.8f,6.2f},ITEM_ROCK,0,.71f},{{-2.5f,6.60f},ITEM_ROCK,0,.47f}
+        {{7.3f,-5.8f},ITEM_TREE,0,1.11f},{{10.1f,-5.4f},ITEM_TREE,0,1.28f},
+        {{8.9f,1.35f},ITEM_TREE,0,1.20f},{{7.7f,3.7f},ITEM_ROCK,0,.84f},
+        {{-7.8f,2.7f},ITEM_ROCK,0,.82f},{{-9.4f,4.9f},ITEM_TREE,0,1.10f},
+        {{9.7f,6.35f},ITEM_TREE,0,1.16f},{{-5.5f,5.9f},ITEM_ROCK,0,.78f},
+        {{5.4f,6.0f},ITEM_ROCK,0,.71f},{{-3.2f,6.4f},ITEM_ROCK,0,.47f}
     };
     GeometryBatch geometry,*batch=&geometry;
     batch_begin(batch,r);
@@ -454,8 +481,7 @@ void scene_draw(SDL_Renderer *r,SDL_Texture *ground,const Game *g,const SceneEff
         SDL_Rect full={0,0,VIEW_WIDTH,VIEW_HEIGHT};
         SDL_RenderCopy(r,ground,NULL,&full);
     } else floor_draw(batch);
-    border_draw(batch,g->duel);
-    batch_flush(batch);
+    border_draw(r,g->duel);
     telegraph(r,g);
     for (unsigned i=0;i<RIPPLE_CAP;++i) if (fx->ripples[i].remaining>0) ripple_draw(r,&fx->ripples[i]);
     Item items[SDL_arraysize(scenery)+OBSTACLE_COUNT+FOOD_COUNT+DEBRIS_CAP+2];
