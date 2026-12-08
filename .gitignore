@@ -3,5 +3,6 @@
 .vscode
 /cmake-build-debug
 /build
+/log/
 /prepare/
 /resources/test.bmp

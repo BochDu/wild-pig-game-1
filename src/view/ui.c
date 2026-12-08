@@ -179,6 +179,14 @@ void ui_marker(SDL_Renderer *r, int x, int y, const char *label, SDL_Color accen
 }
 
 static const SDL_Color teal = {133, 224, 196, 255};
+enum { UI_CENTER = VIEW_WIDTH / 2, DOCK_TOP = VIEW_HEIGHT - 54, NOTICE_Y = DOCK_TOP - 34 };
+
+typedef struct {
+    const char *move, *dash, *combo, *pause, *restart, *language, *confirm, *resume;
+} Keymap;
+
+static const Keymap keyboard = {"WASD / ARROWS", "SPACE", "ENTER", "ESC", "R", "F2", "ENTER", "ENTER / ESC"};
+static const Keymap xbox = {"L STICK / D-PAD", "A", "X", "START", "BACK", "Y", "A", "A / START"};
 
 static SDL_Color impact_text(char *buf, size_t size, const Impact *impact, SceneLanguage l)
 {
@@ -214,7 +222,7 @@ void ui_impact_marker(SDL_Renderer *r, int x, int y, const Impact *impact, Scene
     char label[96];
     SDL_Color accent = impact_text(label, sizeof label, impact, l);
     int lift = (int)lroundf(12 * (1 - impact->time / IMPACT_NOTICE_TIME));
-    y = SDL_min(625, SDL_max(179, y - lift));
+    y = SDL_min(NOTICE_Y - 28, SDL_max(182, y - lift));
     ui_marker(r, x, y, label, accent, -1);
 }
 
@@ -241,6 +249,7 @@ static void pig_card(SDL_Renderer *r, int x, int y, const Game *g, bool boss, Sc
     const float max_weight = boss ? BOSS_MAX_WEIGHT : GOAL_WEIGHT;
     const float pending = boss ? g->boss_pending : g->pending;
     const bool outer = !king && g->phase == GAME_RUNNING && game_in_outer_ring(pig->pos);
+    const bool unsafe = !king && !game_dash_safe(pig->energy);
     const bool low = !king && pig->energy <= LOW_ENERGY, critical = !king && pig->energy < DASH_COST;
     const bool open = !king && pig->counter_window > 0;
     card(r, x, y + 22, HUD_CARD_WIDTH, 154, !boss && critical ? red : accent);
@@ -259,15 +268,16 @@ static void pig_card(SDL_Renderer *r, int x, int y, const Game *g, bool boss, Sc
         status_tone = copper;
     } else if (!boss) {
         status = critical ? tr(l,"体力告急 / 无法冲刺","CRITICAL / NO DASH") :
+            unsafe ? tr(l,"危险 / 先回体力","UNSAFE / REST FIRST") :
             low ? tr(l,"体力偏低","LOW STAMINA") : tr(l,"可以冲刺","CHARGE READY");
-        status_tone = critical ? red : low ? gold : muted;
+        status_tone = critical ? red : unsafe ? gold : low ? gold : muted;
     }
     if (status) text(r, right - text_width(status, 2), y + 32, status, 2, status_tone);
     if (open) meter(r, left, y + 51, bar, 3, pig->counter_window / TERRAIN_OPENING_TIME, status_tone);
     else rect(r, left, y + 51, bar, 1, edge);
 
     text(r, left, y + 57, tr(l,"体重","WEIGHT"), 2, muted);
-    snprintf(buf, sizeof buf, tr(l,"%d / %d 斤","%d / %d JIN"), (int)weight, (int)max_weight);
+    snprintf(buf, sizeof buf, tr(l,"%d 斤","%d JIN"), (int)weight);
     text(r, right - text_width(buf, 2), y + 57, buf, 2, white);
     meter(r, left, y + 77, bar, 7, weight / max_weight, accent);
     if (pending > 0) {
@@ -297,13 +307,17 @@ static void pig_card(SDL_Renderer *r, int x, int y, const Game *g, bool boss, Sc
         hit->kind == IMPACT_GRAZE || hit->kind == IMPACT_DIVINE ? gold : red);
     meter_loss(r, left, y + 112, bar, 9, (pig->energy + lost) / FULL_ENERGY,
         pig->dash_spent / FULL_ENERGY, pig->dash_notice, gold);
-    if (!boss && !king) rect(r, left + (int)(bar * DASH_COST / FULL_ENERGY), y + 110, 2, 13, white);
+    if (!boss && !king) {
+        rect(r, left + (int)(bar * DASH_COST / FULL_ENERGY), y + 110, 2, 13, white);
+        rect(r, left + (int)(bar * UNSAFE_ENERGY / FULL_ENERGY), y + 110, 2, 13, copper);
+    }
 
     if (hit->time > 0 && hit->kind != IMPACT_NONE) {
         SDL_Color tone = impact_text(buf, sizeof buf, hit, l);
         text(r, left, y + 129, buf, 2, tone);
-    } else if (king) text(r, left, y + 129, tr(l,"空格冲刺可撞碎树石","DASH TO BREAK OBSTACLES"), 2, gold);
+    } else if (king) text(r, left, y + 129, tr(l,"冲刺可撞碎树石","DASH TO BREAK OBSTACLES"), 2, gold);
     else if (pig->energy <= 0) text(r, left, y + 129, tr(l,"体力耗尽","NO STAMINA"), 2, red);
+    else if (!boss && unsafe) text(r, left, y + 129, tr(l,"危险：先回体力，别撞","UNSAFE: REST BEFORE RAM"), 2, gold);
     else if (!boss && low) text(r, left, y + 129, tr(l,"拉开距离，找点吃的","MAKE SPACE. FIND FOOD."), 2, stamina);
     else if (pending > 0) {
         snprintf(buf, sizeof buf, tr(l,"+%.1f 斤 / 每秒增 %.0f 斤","+%.1f JIN / %.0f PER S"), pending, DIGEST_RATE);
@@ -317,76 +331,130 @@ static void pig_card(SDL_Renderer *r, int x, int y, const Game *g, bool boss, Sc
     }
 }
 
-static void draw_hud(SDL_Renderer *r, const Game *g, int y, SceneLanguage l)
+static void draw_hud(SDL_Renderer *r, const Game *g, int y, SceneLanguage l, const Keymap *keys)
 {
-    char buf[96], ring_rule[96];
-    snprintf(ring_rule, sizeof ring_rule, tr(l,"外圈：每秒减 %.0f 斤","OUTER RING: -%.0f JIN / S"), OUTER_WEIGHT_LOSS);
+    char buf[112], ring_rule[96];
+    const char *combo_key = keys == &xbox ? keys->combo : tr(l,"回车",keys->combo);
+    snprintf(ring_rule, sizeof ring_rule, tr(l,"外圈：每秒减 %.0f 斤","OUTER: -%.0f JIN/S"), OUTER_WEIGHT_LOSS);
     pig_card(r, HUD_CARD_MARGIN, y, g, false, l, ring_rule);
     pig_card(r, VIEW_WIDTH - HUD_CARD_MARGIN - HUD_CARD_WIDTH, y, g, true, l, ring_rule);
 
-    const char *goal = g->ascended ? tr(l,"猪王降临","BOAR KING") : tr(l,"长到 200 斤","GROW TO 200 JIN");
-    centered(r, 640, y + 15, tr(l,"老树林","THE OLD GROVE"), 2, muted);
-    centered(r, 640, y + 33, goal, 3, gold);
+    bool running = g->phase == GAME_RUNNING;
+    bool ordinary = running && !g->ascended;
+    bool lethal = ordinary && game_charge_lethal(g);
+    bool unsafe = ordinary && !game_dash_safe(g->player.energy);
+    bool rival_open = ordinary && !lethal && g->boss.counter_window > 0;
+    const int width = 520, left = UI_CENTER - width / 2, divider = left + 296;
+    int height = !running ? 88 : rival_open ? 142 : 114;
+    rect(r, left, y + 12, width, height, (SDL_Color){18, 29, 24, 235});
+    rect(r, left, y + 12, width, 2, edge);
+    const char *goal = g->ascended ? tr(l,"猪王降临","BOAR KING") : tr(l,"耗尽对手体力","DRAIN RIVAL STAMINA");
+    centered(r, UI_CENTER, y + 22, goal, 3, gold);
     int seconds = (int)g->time;
     snprintf(buf, sizeof buf, tr(l,"已用 %02d:%02d","TIME %02d:%02d"), seconds / 60, seconds % 60);
-    centered(r, 640, y + 60, buf, 2, muted);
+    centered(r, UI_CENTER, y + 52, buf, 2, muted);
+    rect(r, left + 12, y + 72, width - 24, 1, edge);
     if (g->ascended) {
-        centered(r, 640, y + 78, tr(l,"撞击或连击耗尽对手体力才获胜","RAM OR COMBO TO DRAIN RIVAL STAMINA"), 2, white);
-        centered(r, 640, y + 96, tr(l,"冲刺可转向、撞碎树石","STEER AND SMASH OBSTACLES WHILE DASHING"), 2, gold);
+        centered(r, UI_CENTER, y + 78, tr(l,"冲刺可转向、撞碎树石","STEER AND SMASH OBSTACLES WHILE DASHING"), 2, gold);
     } else {
-        centered(r, 640, y + 78, tr(l,"停稳回体力：4 点减 1 斤","REST: 4 STAMINA COSTS 1 JIN"), 2, muted);
-        centered(r, 640, y + 96, ring_rule, 2, copper);
+        centered(r, (left + divider) / 2, y + 78,
+            tr(l,"停稳：+4 体力 / -1 斤","REST: +4 STAM / -1 JIN"), 2, muted);
+        rect(r, divider, y + 78, 1, 16, edge);
+        centered(r, (divider + left + width) / 2, y + 78, ring_rule, 2, copper);
     }
-    if (g->phase != GAME_RUNNING) return;
-    if (!g->ascended && game_charge_lethal(g)) {
-        ui_marker(r, 640, y + 115, tr(l,"重撞可能出局！快侧闪","HEAVY HIT MAY KO! DODGE SIDEWAYS"), red, -1);
-    } else if (!g->ascended && g->boss.counter_window > 0) {
+    if (!running) return;
+    if (lethal) {
+        ui_marker(r, UI_CENTER, y + 97, tr(l,"重撞可能出局！快侧闪","HEAVY HIT MAY KO! DODGE SIDEWAYS"), red, -1);
+    } else if (rival_open) {
         snprintf(buf, sizeof buf, tr(l,"对手破绽 %.1f 秒","RIVAL OPEN %.1f S"), g->boss.counter_window);
-        ui_marker(r, 640, y + 115, buf, teal, g->boss.counter_window / TERRAIN_OPENING_TIME);
-        snprintf(buf, sizeof buf, tr(l,"近身点按回车 / 正面撞击 +%.0f%%","TAP ENTER NEARBY / HEAD-ON RAM +%.0f%%"),
-            (TERRAIN_COUNTER_BOOST - 1) * 100);
-        centered(r, 640, y + 146, buf, 2, white);
-    } else if (!g->ascended && g->player.counter_window > 0) {
-        ui_marker(r, 640, y + 115, tr(l,"破绽未消，先拉开距离","YOU ARE OPEN. MAKE SPACE."), red,
+        ui_marker(r, UI_CENTER, y + 97, buf, teal, g->boss.counter_window / TERRAIN_OPENING_TIME);
+        if (unsafe)
+            snprintf(buf, sizeof buf, tr(l,"近身点按 %s / 连击不耗体力","TAP %s NEARBY / COMBO COSTS NO STAMINA"), combo_key);
+        else
+            snprintf(buf, sizeof buf, tr(l,"近身点按 %s / 正面撞击 +%.0f%%","TAP %s NEARBY / HEAD-ON RAM +%.0f%%"),
+                combo_key, (TERRAIN_COUNTER_BOOST - 1) * 100);
+        centered(r, UI_CENTER, y + 130, buf, 2, white);
+    } else if (unsafe) {
+        ui_marker(r, UI_CENTER, y + 97, tr(l,"危险：先回体力，别撞","UNSAFE: REST BEFORE RAMMING"), red, -1);
+    } else if (ordinary && g->player.counter_window > 0) {
+        ui_marker(r, UI_CENTER, y + 97, tr(l,"破绽未消，先拉开距离","YOU ARE OPEN. MAKE SPACE."), red,
             g->player.counter_window / TERRAIN_OPENING_TIME);
     } else if (g->ascended) {
-        snprintf(buf, sizeof buf, tr(l,"近身点按回车，%.2f 秒内连续命中","TAP ENTER NEARBY. %.2f S BETWEEN HITS"), COMBO_TAP_WINDOW);
-        centered(r, 640, y + 116, buf, 2, white);
+        snprintf(buf, sizeof buf, tr(l,"近身点按 %s，%.2f 秒内连续命中","TAP %s NEARBY. %.2f S BETWEEN HITS"),
+            combo_key, COMBO_TAP_WINDOW);
+        centered(r, UI_CENTER, y + 102, buf, 2, white);
     } else {
-        centered(r, 640, y + 116, tr(l,"树石前诱敌，锁定后侧闪","BAIT AT TREES OR ROCKS. DODGE ON LOCK."), 2, teal);
-        centered(r, 640, y + 136, tr(l,"对手露出破绽时才能连击","COMBO ONLY DURING RIVAL OPENING"), 2, white);
+        centered(r, UI_CENTER, y + 102, tr(l,"靠近食物停下进食 / 引对手撞树石","STOP TO EAT / BAIT INTO TREES OR ROCKS"), 2, teal);
     }
 }
 
-static void controls(SDL_Renderer *r, int y, SceneLanguage l, const Game *running)
+static void primary_prompt(SDL_Renderer *r, int y, const char *key, const char *label, SDL_Color accent)
 {
-    const char *combo = NULL;
-    if (running) {
-        if (running->ascended) combo = tr(l,"近身连击","COMBO");
-        else if (game_follow_up_unlocked(running)) combo = tr(l,"破绽追击","OPENING COMBO");
-        else combo = tr(l,"等对手破绽","WAIT FOR OPENING");
+    int cap = text_width(key, 2) + 18;
+    int width = cap + text_width(label, 3) + 36;
+    int left = UI_CENTER - width / 2;
+    rect(r, left + 2, y + 3, width, 38, ink);
+    rect(r, left, y, width, 38, accent);
+    rect(r, left + 10, y + 6, cap, 26, ink);
+    centered(r, left + 10 + cap / 2, y + 12, key, 2, white);
+    text(r, left + cap + 22, y + 8, label, 3, ink);
+}
+
+typedef struct { const char *key, *label; bool dim; } Shortcut;
+
+static void shortcut_bar(SDL_Renderer *r, const Game *g, bool paused, bool celebrating, SceneLanguage l, const Keymap *keys)
+{
+    const bool is_xbox = keys == &xbox;
+    Shortcut items[6];
+    int count = 0;
+    if (g->phase == GAME_RUNNING && !paused) {
+        bool open = game_follow_up_unlocked(g);
+        const char *combo = g->ascended ? tr(l,"近身连击","COMBO") : open ? tr(l,"破绽追击","OPENING COMBO") :
+            tr(l,"等对手破绽","WAIT FOR OPENING");
+        items[count++] = (Shortcut){keys->move, tr(l,"移动","MOVE"), false};
+        items[count++] = (Shortcut){keys->dash, tr(l,"冲刺","DASH"), !g->ascended && !game_dash_safe(g->player.energy)};
+        items[count++] = (Shortcut){keys->combo, combo, !open};
+        items[count++] = (Shortcut){keys->pause, tr(l,"暂停","PAUSE"), false};
+    } else if (celebrating) {
+        items[count++] = (Shortcut){NULL, tr(l,"获胜！","VICTORY!"), false};
+    } else if (g->phase == GAME_READY && !is_xbox) {
+        items[count++] = (Shortcut){keys->move, tr(l,"开始","START"), false};
+        items[count++] = (Shortcut){"CLICK", tr(l,"开始","START"), false};
+        items[count++] = (Shortcut){keys->pause, tr(l,"退出","QUIT"), false};
     }
-    const struct { const char *key, *label; } keys[] = {
-        {"WASD",tr(l,"移动","MOVE")}, {"SPACE",tr(l,"撞击","RAM")}, {"ENTER",combo},
-        {NULL,tr(l,"靠近食物停下进食","STOP NEAR FOOD TO EAT")},
-        {"ESC",running ? tr(l,"暂停","PAUSE") : NULL}, {"F2",tr(l,"ENGLISH","中文")}
-    };
-    int width = 0;
-    for (unsigned i = 0; i < SDL_arraysize(keys); ++i) {
-        if (!keys[i].label) continue;
-        width += (keys[i].key ? text_width(keys[i].key, 2) + 24 : 0) + text_width(keys[i].label, 2) + (width > 0 ? 28 : 0);
-    }
-    int x = (VIEW_WIDTH - width) / 2;
-    for (unsigned i = 0; i < SDL_arraysize(keys); ++i) {
-        if (!keys[i].label) continue;
-        if (keys[i].key) {
-            int key_width = text_width(keys[i].key, 2) + 16;
-            rect(r, x, y, key_width, 26, (SDL_Color){66, 79, 58, 255});
-            centered(r, x + key_width / 2, y + 6, keys[i].key, 2, gold);
-            x += key_width + 8;
+    items[count++] = (Shortcut){keys->restart, tr(l,"新一局","NEW RUN"), false};
+    items[count++] = (Shortcut){keys->language, tr(l,"ENGLISH","中文"), false};
+
+    const char *device = is_xbox ? "XBOX" : tr(l,"键鼠","KEYS");
+    const int margin = 26, y = DOCK_TOP + 13, gap = 18;
+    int device_width = text_width(device, 2) + 20;
+    int start = margin + device_width + 22;
+    int width = (count - 1) * gap;
+    for (int i = 0; i < count; ++i)
+        width += (items[i].key ? text_width(items[i].key, 2) + 24 : 0) + text_width(items[i].label, 2);
+    int x = start + SDL_max(0, (VIEW_WIDTH - margin - start - width) / 2);
+    rect(r, 0, DOCK_TOP, VIEW_WIDTH, VIEW_HEIGHT - DOCK_TOP, (SDL_Color){17, 29, 24, 251});
+    rect(r, 0, DOCK_TOP, VIEW_WIDTH, 1, edge);
+    rect(r, margin, y, device_width, 28, ink);
+    rect(r, margin, y + 26, device_width, 2, is_xbox ? green : gold);
+    centered(r, margin + device_width / 2, y + 6, device, 2, is_xbox ? green : gold);
+    rect(r, start - 11, y + 3, 1, 22, edge);
+    for (int i = 0; i < count; ++i) {
+        const Shortcut *item = &items[i];
+        if (item->key) {
+            SDL_Color fill = item->dim ? ink : (SDL_Color){66, 79, 58, 255};
+            SDL_Color fg = item->dim ? muted : gold;
+            if (!item->dim && is_xbox && !item->key[1]) {
+                fill = item->key[0] == 'A' ? green : item->key[0] == 'X' ? teal : gold;
+                fg = ink;
+            }
+            int cap = text_width(item->key, 2) + 16;
+            rect(r, x, y, cap, 28, fill);
+            centered(r, x + cap / 2, y + 6, item->key, 2, fg);
+            x += cap + 8;
         }
-        text(r, x, y + 6, keys[i].label, 2, keys[i].key ? white : gold);
-        x += text_width(keys[i].label, 2) + 28;
+        text(r, x, y + 6, item->label, 2, item->dim ? muted : item->key ? white : gold);
+        x += text_width(item->label, 2) + gap;
     }
 }
 
@@ -397,7 +465,7 @@ static void message(SDL_Renderer *r, const Game *g, SceneLanguage l)
         snprintf(buf, sizeof buf, g->ascended ? tr(l,"猪王连击 X%u","ROYAL COMBO X%u") : tr(l,"近身连击 X%u","CLOSE COMBO X%u"),
             g->combo_count);
         SDL_Color tone = g->combo_window <= 0 ? muted : g->ascended || g->combo_count >= 3 ? gold : teal;
-        ui_marker(r, 640, 640, buf, tone, g->combo_window / COMBO_TAP_WINDOW);
+        ui_marker(r, UI_CENTER, NOTICE_Y, buf, tone, g->combo_window / COMBO_TAP_WINDOW);
         return;
     }
     bool grazed = g->player.impact.kind == IMPACT_GRAZE;
@@ -408,74 +476,86 @@ static void message(SDL_Renderer *r, const Game *g, SceneLanguage l)
         [EVENT_SPILLED] = grazed ? tr(l,"被擦碰，吃的丢了！","GRAZED! MEAL LOST.") : tr(l,"被重撞，吃的丢了！","HIT! MEAL LOST."),
         [EVENT_RIVAL_HIT] = tr(l,"顶中了！趁机找食物。","GOOD HIT! MAKE ROOM TO EAT."),
         [EVENT_DENIED] = tr(l,"体力不够。","NOT ENOUGH STAMINA."),
+        [EVENT_UNSAFE] = tr(l,"危险：先回体力，再撞击。","UNSAFE: REST BEFORE RAMMING."),
         [EVENT_CLASH] = tr(l,"正面相撞，拉开距离！","HEAD-ON CLASH! MAKE SPACE.")
     };
     if (g->event_time <= 0 || (unsigned)g->event >= SDL_arraysize(lines) || !lines[g->event]) return;
-    SDL_Color tone = g->event == EVENT_HIT || g->event == EVENT_SPILLED || g->event == EVENT_DENIED ? red : gold;
-    ui_marker(r, 640, 640, lines[g->event], tone, -1);
+    SDL_Color tone = g->event == EVENT_HIT || g->event == EVENT_SPILLED || g->event == EVENT_DENIED ||
+        g->event == EVENT_UNSAFE ? red : gold;
+    ui_marker(r, UI_CENTER, NOTICE_Y, lines[g->event], tone, -1);
 }
 
-static void menu(SDL_Renderer *r, const SceneView *view, float exit, SceneLanguage l)
+static void menu(SDL_Renderer *r, const SceneView *view, float exit, SceneLanguage l, const Keymap *keys)
 {
-    /* Keep both boars and the arena visible, including during the start animation. */
-    int top = 16 - (int)lroundf(165 * exit), bottom = 584 + (int)lroundf(150 * exit);
-    card(r, 380, top, 520, 132, gold);
-    centered(r, 640, top + 14, tr(l,"老树林 / 一场逆袭","THE OLD GROVE / ONE ARENA"), 2, gold);
-    centered(r, 640, top + 43, tr(l,"野猪冲撞","BOAR RAM"), 7, white);
-    rect(r, 507, top + 119, 266, 2, edge);
+    int top = 16 - (int)lroundf(165 * exit), bottom = 562 + (int)lroundf(164 * exit);
+    card(r, UI_CENTER - 260, top, 520, 124, gold);
+    centered(r, UI_CENTER, top + 17, tr(l,"老树林 / 一场逆袭","THE OLD GROVE / ONE ARENA"), 2, gold);
+    centered(r, UI_CENTER, top + 45, tr(l,"野猪冲撞","BOAR RAM"), 7, white);
+    rect(r, UI_CENTER - 101, top + 108, 202, 2, edge);
 
-    card(r, 212, bottom, 856, 80, gold);
-    centered(r, 640, bottom + 5, tr(l,"从 55 斤长到 200 斤，成为猪王。","GROW FROM 55 TO 200 JIN. BECOME THE BOAR KING."), 2, white);
-    centered(r, 640, bottom + 24, tr(l,"猪王用撞击或近身连击耗尽对手体力才获胜。","AS KING: RAM OR COMBO TO DRAIN RIVAL STAMINA."), 2, muted);
-    const char *key = tr(l,"ENTER 或移动键 / 开始","ENTER OR MOVE / START");
-    int width = text_width(key, 2) + 48;
+    card(r, UI_CENTER - 376, bottom, 752, 95, gold);
+    centered(r, UI_CENTER, bottom + 9, tr(l,"停下进食补体力，耗尽对手体力即可获胜。","STOP TO EAT AND RECOVER. DRAIN RIVAL STAMINA TO WIN."), 2, white);
+    centered(r, UI_CENTER, bottom + 29, tr(l,"引对手撞树石，趁破绽反击。","BAIT THE RIVAL INTO A TREE OR ROCK. THEN STRIKE."), 2, muted);
     float pulse = .5f + .5f * sinf(view->time * 2.8f);
-    SDL_Color button = {245, (Uint8)(188 + 22 * pulse), (Uint8)(99 + 28 * pulse), 255};
-    rect(r, 640 - width / 2, bottom + 44, width, 30, button);
-    centered(r, 640, bottom + 52, key, 2, ink);
+    SDL_Color button = {245, (Uint8)(188 + 18 * pulse), (Uint8)(99 + 23 * pulse), 255};
+    primary_prompt(r, bottom + 50, keys->confirm, tr(l,"开始","START"), button);
 }
 
-static void overlay(SDL_Renderer *r, const Game *g, bool paused, SceneLanguage l)
+static void result_stats(SDL_Renderer *r, const Game *g, int y, SceneLanguage l)
 {
-    const char *title, *kicker, *line1, *line2, *key;
+    char value[4][24];
+    int seconds = (int)g->time;
+    snprintf(value[0], sizeof value[0], "%02d:%02d", seconds / 60, seconds % 60);
+    snprintf(value[1], sizeof value[1], tr(l,"%d 斤","%d JIN"), (int)g->weight);
+    snprintf(value[2], sizeof value[2], "%d", g->meals);
+    snprintf(value[3], sizeof value[3], "%d", g->hits);
+    const char *labels[] = {tr(l,"已用","TIME"), tr(l,"体重","WEIGHT"), tr(l,"进食","MEALS"), tr(l,"被撞","HITS")};
+    const int cell = 146, gap = 10, left = UI_CENTER - (4 * cell + 3 * gap) / 2;
+    for (int i = 0; i < 4; ++i) {
+        int x = left + i * (cell + gap);
+        rect(r, x, y, cell, 66, ink);
+        centered(r, x + cell / 2, y + 9, labels[i], 2, muted);
+        centered(r, x + cell / 2, y + 32, value[i], 3, white);
+    }
+}
+
+static void overlay(SDL_Renderer *r, const Game *g, bool paused, SceneLanguage l, const Keymap *keys)
+{
+    const char *title, *kicker, *line;
     SDL_Color accent = gold;
-    char stats[96];
     if (paused) {
         title = tr(l,"已暂停","PAUSED"); kicker = tr(l,"歇一口气","TAKE A BREATH");
-        line1 = tr(l,"你的食物还在等你。","YOUR MEAL CAN WAIT.");
-        line2 = tr(l,"也可以按 R 重开。","R TO START A NEW RUN.");
-        key = tr(l,"ENTER 或 ESC / 继续","ENTER OR ESC / RESUME");
+        line = tr(l,"你的食物还在等你。","YOUR MEAL CAN WAIT.");
     } else {
         bool won = g->phase == GAME_WON;
         bool exhausted = g->end == END_EXHAUSTED;
         title = won ? tr(l,"夺回树林","GROVE WON") : exhausted ? tr(l,"体力耗尽","NO STAMINA") : tr(l,"被顶出场","PUSHED OUT");
-        kicker = won ? tr(l,"猪王的胜利","VICTORY OF THE BOAR KING") : tr(l,"大野猪守住了空地","THE RIVAL KEEPS THE GROVE");
-        if (won) line1 = tr(l,"对手体力耗尽，猪王获胜！","RIVAL OUT OF STAMINA. YOU WIN!");
-        else if (exhausted) line1 = g->player.impact.kind == IMPACT_GRAZE ?
+        kicker = won ? tr(l,"胜利","VICTORY") : tr(l,"大野猪守住了空地","THE RIVAL KEEPS THE GROVE");
+        if (won) line = tr(l,"对手体力耗尽，获胜！","RIVAL OUT OF STAMINA. YOU WIN!");
+        else if (exhausted) line = g->player.impact.kind == IMPACT_GRAZE ?
             tr(l,"擦碰耗尽了最后的体力。","A GRAZE TOOK YOUR LAST STAMINA.") :
             tr(l,"重撞耗尽了最后的体力。","A HEAVY HIT TOOK YOUR LAST STAMINA.");
-        else line1 = tr(l,"引它冲锋，趁它收势时偷吃。","BAIT A CHARGE. EAT WHILE IT RECOVERS.");
-        snprintf(stats, sizeof stats, tr(l,"%d 斤 / 进食 %d 次 / 被撞 %d 次","%d JIN / %d MEALS / %d HITS"), (int)g->weight, g->meals, g->hits);
-        line2 = stats; key = tr(l,"ENTER / 返回主界面","ENTER / BACK TO MENU"); accent = won ? gold : red;
+        else line = tr(l,"引它冲锋，趁它收势时偷吃。","BAIT A CHARGE. EAT WHILE IT RECOVERS.");
+        accent = won ? gold : red;
     }
-    rect(r, 0, 0, VIEW_WIDTH, VIEW_HEIGHT, (SDL_Color){10, 20, 16, 145});
-    card(r, 274, 177, 732, 339, accent);
-    centered(r, 640, 207, kicker, 2, accent);
-    centered(r, 640, 247, title, 7, white);
-    rect(r, 507, 321, 266, 2, edge);
-    centered(r, 640, 343, line1, 2, white);
-    centered(r, 640, 374, line2, 2, muted);
-    int width = text_width(key, 2) + 48;
-    rect(r, 640 - width / 2, 432, width, 44, accent);
-    centered(r, 640, 447, key, 2, ink);
-    controls(r, 683, l, NULL);
+    int top = paused ? 229 : 179;
+    rect(r, 0, 0, VIEW_WIDTH, VIEW_HEIGHT, (SDL_Color){10, 20, 16, 156});
+    card(r, UI_CENTER - 360, top, 720, paused ? 248 : 350, accent);
+    centered(r, UI_CENTER, top + 24, kicker, 2, accent);
+    centered(r, UI_CENTER, top + 56, title, 7, white);
+    rect(r, UI_CENTER - 132, top + 122, 264, 2, edge);
+    centered(r, UI_CENTER, top + 144, line, 2, white);
+    if (!paused) result_stats(r, g, top + 179, l);
+    primary_prompt(r, top + (paused ? 184 : 267), paused ? keys->resume : keys->confirm,
+        paused ? tr(l,"继续","RESUME") : tr(l,"返回主界面","BACK TO MENU"), accent);
 }
 
 void ui_draw(SDL_Renderer *r, const Game *g, const SceneView *view, bool paused, SceneLanguage l)
 {
+    const Keymap *keys = view->input == SCENE_XBOX ? &xbox : &keyboard;
     if (g->phase == GAME_READY) {
-        menu(r, view, 0, l);
-        controls(r, 683, l, NULL);
+        menu(r, view, 0, l, keys);
+        shortcut_bar(r, g, false, false, l, keys);
         return;
     }
     bool running = g->phase == GAME_RUNNING;
@@ -494,11 +574,9 @@ void ui_draw(SDL_Renderer *r, const Game *g, const SceneView *view, bool paused,
         rect(r, 0, 0, 7, VIEW_HEIGHT, rim);
         rect(r, VIEW_WIDTH - 7, 0, 7, VIEW_HEIGHT, rim);
     }
-    draw_hud(r, g, (int)lroundf(-182 * (1 - exit)), l);
-    if (exit < 1) menu(r, view, exit, l);
-    if (running) message(r, g, l);
-    rect(r, 0, 670, VIEW_WIDTH, 50, (SDL_Color){17, 29, 24, exit < 1 ? 255 : 245});
-    if (celebrating) centered(r, 640, 689, tr(l,"猪王获胜！R / 新一局","BOAR KING WINS! R / NEW RUN"), 2, gold);
-    else if (!running || paused) overlay(r, g, paused, l);
-    else controls(r, 683, l, g);
+    draw_hud(r, g, (int)lroundf(-182 * (1 - exit)), l, keys);
+    if (exit < 1) menu(r, view, exit, l, keys);
+    if (running && !paused) message(r, g, l);
+    if (!celebrating && (!running || paused)) overlay(r, g, paused, l, keys);
+    shortcut_bar(r, g, paused, celebrating, l, keys);
 }

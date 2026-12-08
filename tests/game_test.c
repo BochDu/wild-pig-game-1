@@ -37,6 +37,7 @@ static void test_food_and_growth(void)
     run(&g, .30f, (GameInput){0});
     CHECK(g.eat_progress > 0 && g.food[0].ripe);
     Game dashing = g;
+    dashing.player.energy = UNSAFE_ENERGY;
     game_step(&dashing, (GameInput){.dash = true});
     CHECK(dashing.player.dash > 0 && dashing.eat_progress == 0 && dashing.food[0].ripe);
     game_step(&g, (GameInput){.move = {1, 0}});
@@ -139,6 +140,54 @@ static void test_comeback_clash(void)
     }
 }
 
+static void test_paid_clash(void)
+{
+    const float energies[] = {FULL_ENERGY, UNSAFE_ENERGY};
+    for (int i = 0; i < 2; ++i) {
+        Game g = setup();
+        g.weight = g.boss_weight = 150;
+        g.player.energy = g.boss.energy = energies[i];
+        g.player.pos = (Vec2){-1.1f, .5f};
+        g.boss.pos = (Vec2){1.1f, .5f};
+        g.boss.face = (Vec2){-1, 0};
+        g.boss_mode = BOSS_AIM;
+        g.boss_timer = GAME_STEP;
+        game_step(&g, (GameInput){.move = {1, 0}, .dash = true});
+        float after_dash = energies[i] - DASH_COST;
+        CHECK(g.player.energy == after_dash && g.boss.energy == after_dash);
+        CHECK(g.player.dash_spent == DASH_COST && g.boss.dash_spent == DASH_COST);
+        for (int step = 0; step < GAME_HZ / 2 && g.event != EVENT_CLASH; ++step)
+            game_step(&g, (GameInput){0});
+        CHECK(g.event == EVENT_CLASH && g.player.impact.kind == IMPACT_HIT && g.boss.impact.kind == IMPACT_HIT);
+        float loss = fminf(after_dash, DASH_RETURN);
+        CHECK(g.player.impact.energy_loss == loss && g.boss.impact.energy_loss == loss);
+        CHECK(g.player.energy == after_dash - loss && g.boss.energy == g.player.energy);
+        CHECK(g.player.stun == g.boss.stun && g.player.stun > 0);
+        CHECK(fabsf(g.player.shove.x + g.boss.shove.x) < .001f);
+        CHECK(loss == after_dash ? g.phase == GAME_LOST && g.end == END_EXHAUSTED : g.phase == GAME_RUNNING);
+    }
+}
+
+static void test_stronger_charge_priority(void)
+{
+    for (int i = 0; i < 2; ++i) {
+        Game g = setup();
+        g.weight = g.boss_weight = 150;
+        g.player = (Pig){.pos = {-.4f, 0}, .face = {1, 0}, .energy = FULL_ENERGY, .dash = .2f, .dash_spent = DASH_COST};
+        g.boss = (Pig){.pos = {.4f, 0}, .face = {-1, 0}, .energy = FULL_ENERGY, .dash = .2f, .dash_spent = DASH_COST};
+        Pig *stronger = i == 0 ? &g.player : &g.boss, *weaker = i == 0 ? &g.boss : &g.player;
+        stronger->drive = (Vec2){9 * stronger->face.x, 0};
+        weaker->drive = (Vec2){4 * weaker->face.x, 0};
+        g.boss_mode = BOSS_DASH;
+        g.boss_timer = g.boss.dash;
+        game_step(&g, (GameInput){0});
+        CHECK(stronger->impact.kind == IMPACT_NONE && stronger->energy == FULL_ENERGY);
+        CHECK(weaker->impact.kind == IMPACT_HIT && weaker->impact.energy_loss == DASH_RETURN);
+        CHECK(weaker->drive.x == 0 && weaker->stun > 0);
+        CHECK(stronger->dash == 0 && fabsf(stronger->drive.x) > 2 && fabsf(stronger->drive.x) < 2.5f);
+    }
+}
+
 static void test_weighted_movement(void)
 {
     Game light = setup();
@@ -211,7 +260,7 @@ static void test_boss_pace_and_dodge(void)
     g.boss.pos = (Vec2){4, 0};
     g.boss_cooldown = 2;
     run(&g, .2f, (GameInput){0});
-    CHECK(g.boss.drive.x < -4.2f);
+    CHECK(g.boss.drive.x < -4.6f);
 
     g = setup();
     g.player.pos = (Vec2){-1.8f, .55f};
@@ -229,7 +278,7 @@ static void test_boss_pace_and_dodge(void)
     run(&g, .25f, dodge);
     CHECK(g.boss.drive.x < -10.5f && g.hits == 0);
     run(&g, .30f, (GameInput){0});
-    CHECK(g.boss_mode == BOSS_RECOVER && g.boss_timer < .65f);
+    CHECK(g.boss_mode == BOSS_RECOVER && g.boss_timer < .70f);
     CHECK(g.hits == 0 && g.player.energy == FULL_ENERGY && g.phase == GAME_RUNNING);
 }
 
@@ -277,6 +326,108 @@ static Game incoming_charge(float weight, float boss_weight, float energy, float
     return g;
 }
 
+static void test_ram_return_and_free_combo(void)
+{
+    Game incoming = setup();
+    incoming.weight = incoming.boss_weight = 150;
+    incoming.player.pos = (Vec2){0, .5f};
+    incoming.player.recovery_delay = 60;
+    float contact = game_player_radius(&incoming) + game_boss_radius(&incoming);
+    incoming.boss.pos = (Vec2){contact + .03f, .5f};
+    incoming.boss.face = (Vec2){-1, 0};
+    incoming.boss.drive = (Vec2){-9.4f, 0};
+    incoming.boss.dash = .3f;
+    incoming.boss.dash_spent = DASH_COST;
+    incoming.boss_mode = BOSS_DASH;
+    incoming.boss_timer = .3f;
+    game_step(&incoming, (GameInput){0});
+    CHECK(incoming.player.impact.kind == IMPACT_HIT);
+    CHECK(incoming.player.impact.energy_loss >= 3.0f * DASH_COST);
+
+    Game outgoing = setup();
+    outgoing.weight = outgoing.boss_weight = 150;
+    outgoing.player.pos = (Vec2){0, .5f};
+    outgoing.player.face = (Vec2){1, 0};
+    outgoing.player.drive = (Vec2){9.4f, 0};
+    outgoing.player.dash = .3f;
+    outgoing.player.dash_spent = DASH_COST;
+    outgoing.boss.pos = (Vec2){game_player_radius(&outgoing) + game_boss_radius(&outgoing) + .03f, .5f};
+    outgoing.boss.stun = 60;
+    outgoing.boss.recovery_delay = 60;
+    game_step(&outgoing, (GameInput){0});
+    CHECK(outgoing.boss.impact.kind == IMPACT_HIT);
+    CHECK(outgoing.boss.impact.energy_loss >= 3.0f * DASH_COST);
+
+    Game combo = outgoing;
+    combo.player.energy = 50;
+    combo.player.dash = 0;
+    combo.player.dash_spent = 0;
+    combo.player.pos = (Vec2){0, .5f};
+    combo.boss.pos = (Vec2){game_player_radius(&combo) + game_boss_radius(&combo) + .38f, .5f};
+    combo.boss.stun = 60;
+    combo.boss.energy = FULL_ENERGY;
+    combo.boss.counter_window = TERRAIN_OPENING_TIME;
+    float before = combo.player.energy;
+    game_step(&combo, (GameInput){.follow_up = true});
+    CHECK(combo.player.energy >= before && combo.player.dash_spent == 0);
+    CHECK(combo.boss.energy == FULL_ENERGY - combo.boss.impact.energy_loss);
+}
+
+static void test_symmetric_rules(void)
+{
+    const float speed = 9.4f;
+    Game incoming = incoming_charge(150, 150, FULL_ENERGY, speed);
+    float damage = FULL_ENERGY - incoming.player.energy;
+    float shove = fabsf(incoming.player.shove.x);
+    CHECK(incoming.hits == 1 && incoming.player.impact.kind == IMPACT_HIT);
+    CHECK(damage > 0 && fabsf(incoming.player.impact.energy_loss - damage) < .01f);
+
+    Game outgoing = setup();
+    outgoing.weight = 150;
+    outgoing.boss_weight = 150;
+    outgoing.boss.energy = FULL_ENERGY;
+    float contact = game_player_radius(&outgoing) + game_boss_radius(&outgoing);
+    outgoing.player.pos = (Vec2){0, .5f};
+    outgoing.player.face = (Vec2){1, 0};
+    outgoing.player.drive = (Vec2){speed, 0};
+    outgoing.player.dash = .3f;
+    outgoing.boss.pos = (Vec2){contact + .03f, .5f};
+    outgoing.boss.stun = 60;
+    game_step(&outgoing, (GameInput){0});
+    CHECK(outgoing.boss.impact.kind == IMPACT_HIT);
+    CHECK(fabsf(FULL_ENERGY - outgoing.boss.energy - damage) < .01f);
+    CHECK(fabsf(fabsf(outgoing.boss.shove.x) - shove) < .01f);
+
+    Game boss_recovery = setup();
+    boss_recovery.weight = boss_recovery.boss_weight = 150;
+    boss_recovery.player.pos = (Vec2){0, 0};
+    boss_recovery.boss_mode = BOSS_RECOVER;
+    boss_recovery.boss_timer = 60;
+    boss_recovery.player.energy = boss_recovery.boss.energy = 50;
+    Game player_recovery = boss_recovery;
+    player_recovery.boss_mode = BOSS_PRESS;
+    player_recovery.boss.stun = 60;
+    run(&boss_recovery, 2, (GameInput){0});
+    run(&player_recovery, 2, (GameInput){0});
+    CHECK(fabsf(boss_recovery.player.energy - boss_recovery.boss.energy) < .01f);
+    CHECK(fabsf(player_recovery.player.energy - boss_recovery.player.energy) < .01f);
+    CHECK(fabsf(boss_recovery.weight - boss_recovery.boss_weight) < .01f);
+
+    Game boss_pace = setup();
+    boss_pace.weight = boss_pace.boss_weight = 150;
+    boss_pace.player.pos = (Vec2){-3, 0};
+    boss_pace.boss.pos = (Vec2){4, 0};
+    boss_pace.boss_cooldown = 2;
+    run(&boss_pace, .2f, (GameInput){0});
+    Game player_pace = setup();
+    player_pace.weight = player_pace.boss_weight = 150;
+    player_pace.player.pos = (Vec2){-3, 0};
+    player_pace.boss.pos = (Vec2){4, 0};
+    player_pace.boss.stun = 60;
+    run(&player_pace, .2f, (GameInput){.move = {-1, 0}});
+    CHECK(fabsf(fabsf(boss_pace.boss.drive.x) - fabsf(player_pace.player.drive.x)) < .01f);
+}
+
 static void test_weighted_damage(void)
 {
     const float fast = 9.4f;
@@ -289,8 +440,8 @@ static void test_weighted_damage(void)
     Game grown_rival = incoming_charge(START_WEIGHT, BOSS_MAX_WEIGHT, FULL_ENERGY, fast);
     CHECK(grown_rival.player.energy < light.player.energy);
     CHECK(grown_rival.player.shove.x < light.player.shove.x);
-    Game peak = incoming_charge(START_WEIGHT, BOSS_MAX_WEIGHT, FULL_ENERGY, BOSS_CHARGE_SPEED);
-    CHECK(peak.phase == GAME_RUNNING && peak.player.energy > 0 && peak.player.energy < grown_rival.player.energy);
+    Game peak = incoming_charge(START_WEIGHT, BOSS_MAX_WEIGHT, FULL_ENERGY, fast * 1.2f);
+    CHECK(peak.phase == GAME_LOST && peak.player.energy == 0);
     Game twice_mass = incoming_charge(75, 150, FULL_ENERGY, fast);
     Game slower = incoming_charge(75, 150, FULL_ENERGY, fast * .5f);
     Game equal = incoming_charge(150, 150, FULL_ENERGY, fast);
@@ -311,7 +462,7 @@ static void test_boss_growth_cap(void)
 {
     Game g = setup();
     CHECK(g.boss_weight == BOSS_START_WEIGHT);
-    g.boss_weight = 177;
+    g.boss_weight = BOSS_MAX_WEIGHT - 3;
     g.boss.energy = 20;
     g.boss.recovery_delay = 60;
     g.boss.pos = g.food[1].pos = (Vec2){0, -2};
@@ -319,7 +470,7 @@ static void test_boss_growth_cap(void)
     g.food[2].pos = (Vec2){2, 0};
     g.player.pos = (Vec2){4, 1};
     run(&g, .57f, (GameInput){0});
-    CHECK(g.boss_weight > 177 && g.boss_pending > 2.5f);
+    CHECK(g.boss_weight > BOSS_MAX_WEIGHT - 3 && g.boss_pending > 2.5f);
     CHECK(fabsf(g.boss_weight + g.boss_pending - BOSS_MAX_WEIGHT) < .01f);
     g.boss.stun = 60;
     float before = g.boss_weight;
@@ -347,8 +498,8 @@ static void test_recovery_cost(void)
     run(&g, 2, (GameInput){0});
     CHECK(fabsf(g.player.energy - 53.2f) < .01f);
     CHECK(fabsf(g.weight - (START_WEIGHT - 3.2f * RECOVERY_WEIGHT_COST)) < .01f);
-    CHECK(fabsf(g.boss.energy - 56.2f) < .02f);
-    CHECK(fabsf(g.boss_weight - (BOSS_START_WEIGHT - 6.2f * RECOVERY_WEIGHT_COST)) < .01f);
+    CHECK(fabsf(g.boss.energy - 53.2f) < .02f);
+    CHECK(fabsf(g.boss_weight - (BOSS_START_WEIGHT - 3.2f * RECOVERY_WEIGHT_COST)) < .01f);
     float energy = g.player.energy, weight = g.weight;
     run(&g, .5f, (GameInput){.move = {1, 0}});
     CHECK(g.player.energy == energy && g.weight == weight);
@@ -493,20 +644,46 @@ static void test_glancing_charge(void)
     CHECK(fabsf(FULL_ENERGY - player_graze.boss.energy - (FULL_ENERGY - player_direct.boss.energy) * .5f) < .01f);
 }
 
+static void test_paid_graze(void)
+{
+    for (int i = 0; i < 2; ++i) {
+        Game g = setup();
+        g.weight = g.boss_weight = 150;
+        g.boss.energy = FULL_ENERGY;
+        Pig *attacker = i == 0 ? &g.player : &g.boss, *defender = i == 0 ? &g.boss : &g.player;
+        float contact = game_player_radius(&g) + game_boss_radius(&g);
+        attacker->pos = (Vec2){-.16f, contact + CHARGE_GRAZE * .5f};
+        attacker->face = (Vec2){1, 0};
+        attacker->drive = (Vec2){5, 0};
+        defender->pos = (Vec2){0, 0};
+        g.boss_mode = i == 0 ? BOSS_RECOVER : BOSS_AIM;
+        g.boss_timer = i == 0 ? 1 : GAME_STEP;
+        game_step(&g, (GameInput){.dash = i == 0});
+        CHECK(attacker->energy == FULL_ENERGY - DASH_COST && attacker->dash_spent == DASH_COST);
+        CHECK(defender->impact.kind == IMPACT_GRAZE && defender->impact.energy_loss == DASH_RETURN);
+        CHECK(defender->energy == FULL_ENERGY - DASH_RETURN);
+    }
+}
+
 static void test_active_floor(void)
 {
     Game g = setup();
     g.player.pos = (Vec2){-3, 0};
     g.boss.stun = 60;
-    g.player.energy = DASH_COST;
+    g.player.energy = UNSAFE_ENERGY - 1;
     game_step(&g, (GameInput){.dash = true});
-    CHECK(g.player.dash > 0 && g.player.energy == MIN_ACTIVE_ENERGY && g.phase == GAME_RUNNING);
-    CHECK(g.player.dash_notice == DASH_NOTICE_TIME && g.player.dash_spent == DASH_COST - MIN_ACTIVE_ENERGY);
+    CHECK(g.player.dash == 0 && g.player.energy == UNSAFE_ENERGY - 1 && g.phase == GAME_RUNNING);
+    CHECK(g.event == EVENT_UNSAFE && g.end == END_NONE);
+
+    g.player.energy = UNSAFE_ENERGY;
+    game_step(&g, (GameInput){.dash = true});
+    CHECK(g.player.dash > 0 && g.player.energy == LOW_ENERGY && g.phase == GAME_RUNNING);
+    CHECK(g.player.dash_notice == DASH_NOTICE_TIME && g.player.dash_spent == DASH_COST);
     run(&g, .65f, (GameInput){0});
     float notice = g.player.dash_notice;
     game_step(&g, (GameInput){.dash = true});
-    CHECK(g.player.dash == 0 && g.player.energy == MIN_ACTIVE_ENERGY && g.phase == GAME_RUNNING);
-    CHECK(g.event == EVENT_DENIED && g.end == END_NONE && g.player.dash_notice < notice);
+    CHECK(g.player.dash == 0 && g.player.energy == LOW_ENERGY && g.phase == GAME_RUNNING);
+    CHECK(g.event == EVENT_UNSAFE && g.end == END_NONE && g.player.dash_notice < notice);
     run(&g, .3f, (GameInput){0});
     CHECK(g.player.dash_notice == 0);
 
@@ -515,12 +692,12 @@ static void test_active_floor(void)
     g.player.pos = (Vec2){-1.8f, .5f};
     g.boss.pos = (Vec2){1.6f, .5f};
     g.boss.face = (Vec2){-1, 0};
-    g.boss.energy = DASH_COST;
+    g.boss.energy = UNSAFE_ENERGY;
     g.boss_mode = BOSS_AIM;
     g.boss_timer = GAME_STEP;
     game_step(&g, (GameInput){0});
-    CHECK(g.boss.dash > 0 && g.boss.energy == MIN_ACTIVE_ENERGY && g.phase == GAME_RUNNING);
-    CHECK(g.boss.dash_notice == DASH_NOTICE_TIME && g.boss.dash_spent == DASH_COST - MIN_ACTIVE_ENERGY);
+    CHECK(g.boss.dash > 0 && g.boss.energy == LOW_ENERGY && g.phase == GAME_RUNNING);
+    CHECK(g.boss.dash_notice == DASH_NOTICE_TIME && g.boss.dash_spent == DASH_COST);
     CHECK(g.end == END_NONE);
 
     Game missed = passing_charge(CHARGE_GRAZE + .08f, MIN_ACTIVE_ENERGY);
@@ -543,7 +720,7 @@ static void test_charge_danger(void)
     CHECK(game_charge_lethal(&g));
     g.weight = GOAL_WEIGHT - 1;
     CHECK(!game_charge_lethal(&g));
-    g.player.energy = DASH_COST;
+    g.player.energy = DASH_RETURN;
     CHECK(game_charge_lethal(&g));
     g.player.pos.y += game_player_radius(&g) + game_boss_radius(&g) + CHARGE_GRAZE + .02f;
     CHECK(!game_charge_lethal(&g));
@@ -629,8 +806,16 @@ static void test_terrain_counter(void)
 
     Game floor = lane;
     floor.boss_weight = BOSS_MIN_WEIGHT + 5;
-    floor = terrain_bait(floor, center, east, BOSS_AIM_LOCK);
-    CHECK(floor.boss.impact.kind == IMPACT_COUNTER && floor.boss.impact.weight_loss == 5);
+    floor.boss.pos = (Vec2){-1.0f, 0};
+    floor.boss.face = (Vec2){1, 0};
+    floor.boss.drive = (Vec2){9, 0};
+    floor.boss.dash = .3f;
+    floor.boss_mode = BOSS_DASH;
+    floor.boss_timer = .3f;
+    floor.player.pos = (Vec2){-4, 3};
+    game_step(&floor, (GameInput){0});
+    CHECK(floor.boss.impact.kind == IMPACT_COUNTER &&
+        fabsf(floor.boss.impact.weight_loss - 5) < .01f);
     CHECK(floor.boss_weight == BOSS_MIN_WEIGHT);
 
     success.obstacles[2].pos = (Vec2){0, 16};
@@ -673,7 +858,10 @@ static void test_terrain_hits_both(void)
     aim_at_terrain(&light, true, 0, 9);
     aim_at_terrain(&heavy, true, 0, 9);
     aim_at_terrain(&heavy, false, 2, 9);
+    slow.weight = slow.boss_weight;
+    slow.boss.energy = slow.player.energy;
     aim_at_terrain(&slow, true, 0, 5);
+    aim_at_terrain(&slow, false, 2, 5);
     game_step(&light, (GameInput){0});
     game_step(&heavy, (GameInput){0});
     game_step(&slow, (GameInput){0});
@@ -687,6 +875,10 @@ static void test_terrain_hits_both(void)
     CHECK(heavy.player.counter_window == TERRAIN_OPENING_TIME && heavy.boss.counter_window == TERRAIN_OPENING_TIME);
     CHECK(!heavy.obstacles[0].broken && !heavy.obstacles[2].broken && heavy.player.energy == FULL_ENERGY);
     CHECK(slow.player.impact.kind == IMPACT_WALL && slow.player.impact.weight_loss == 0 && slow.player.counter_window == 0);
+    CHECK(slow.boss.impact.kind == IMPACT_WALL && slow.boss.impact.weight_loss == 0 && slow.boss.counter_window == 0);
+    CHECK(slow.player.dash == 0 && slow.boss.dash == 0);
+    CHECK(slow.player.stun == slow.boss.stun && slow.player.stun > 0 && slow.boss_timer == slow.boss.stun);
+    CHECK(slow.player.energy == slow.boss.energy && slow.pending == slow.boss_pending);
 
     game_step(&heavy, (GameInput){.dash = true});
     CHECK(heavy.player.dash == 0 && heavy.player.stun > 0);
@@ -717,7 +909,7 @@ static void test_king_victory(void)
     g.boss_weight = BOSS_MAX_WEIGHT;
     g.boss.energy = MIN_ACTIVE_ENERGY;
     Game early = charge_pair(g, 8, 0);
-    CHECK(!early.ascended && early.boss.energy == 0 && early.phase == GAME_RUNNING && early.end == END_NONE);
+    CHECK(!early.ascended && early.boss.energy == 0 && early.phase == GAME_WON && early.end == END_RIVAL_EXHAUSTED);
 
     g.weight = GOAL_WEIGHT - .01f;
     g.pending = GOAL_WEIGHT - g.weight;
@@ -735,7 +927,7 @@ static void test_king_victory(void)
 
     g.player.pos = (Vec2){-ARENA_RADIUS - .02f, 0};
     g.boss.pos = (Vec2){ARENA_RADIUS + .02f, 0};
-    g.boss.energy = 0;
+    g.boss.energy = FULL_ENERGY;
     g.boss.stun = 60;
     run(&g, 12, (GameInput){0});
     CHECK(g.phase == GAME_RUNNING && g.end == END_NONE && g.ascended && g.weight == GOAL_WEIGHT);
@@ -826,7 +1018,7 @@ static void test_combo_taps(void)
     game_step(&blocked, tap);
     game_step(&exhausted, tap);
     CHECK(distant.combo_count == 0 && blocked.combo_count == 0);
-    CHECK(exhausted.boss.energy == 0 && exhausted.phase == GAME_RUNNING && exhausted.end == END_NONE);
+    CHECK(exhausted.boss.energy == 0 && exhausted.phase == GAME_WON && exhausted.end == END_RIVAL_EXHAUSTED);
 
     game_step(&g, tap);
     CHECK(g.combo_count == 1 && g.boss.impact.kind == IMPACT_COMBO && g.boss.impact.combo == 1);
@@ -995,16 +1187,21 @@ int main(void)
     test_hit_and_loss();
     test_charge_and_ring_out();
     test_comeback_clash();
+    test_paid_clash();
+    test_stronger_charge_priority();
     test_weighted_movement();
     test_charge_acceleration();
     test_boss_pace_and_dodge();
     test_late_counter();
     test_boss_forages();
+    test_ram_return_and_free_combo();
+    test_symmetric_rules();
     test_weighted_damage();
     test_boss_growth_cap();
     test_recovery_cost();
     test_weighted_eating();
     test_glancing_charge();
+    test_paid_graze();
     test_active_floor();
     test_charge_danger();
     test_terrain_counter();

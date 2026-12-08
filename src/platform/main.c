@@ -1,11 +1,32 @@
 #include <SDL.h>
+#include <errno.h>
+#include <inttypes.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
+#ifdef _WIN32
+#include <direct.h>
+#include <wchar.h>
+#else
+#include <sys/stat.h>
+#endif
 
 #include "view/ui.h"
 
 typedef enum { KEY_NONE, KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_DASH, KEY_FOLLOW_UP } Control;
+typedef enum { INPUT_SYSTEM, INPUT_KEYBOARD, INPUT_XBOX, INPUT_MOUSE } InputSource;
+enum { FOLLOW_QUEUE_SIZE = 8, LOG_PATH_CAP = 4096, LOG_FLUSH_MS = 2000 };
+
+typedef struct {
+    FILE *file;
+    uint64_t tick, flush_at;
+    unsigned match, move_sources;
+    Vec2 move;
+    bool dirty;
+} RunLog;
+
 typedef struct {
     Game game;
     SceneEffects effects;
@@ -14,9 +35,239 @@ typedef struct {
     SceneLanguage language;
     uint32_t seed;
     SDL_AudioDeviceID audio;
+    RunLog log;
+    InputSource dash_source, combo_source, follow_sources[FOLLOW_QUEUE_SIZE];
     unsigned follow_ups;
+    SDL_GameController *controller;
+    SDL_JoystickID controller_id;
+    Uint32 controller_buttons;
+    int stick_x, stick_y;
     bool quit, paused, dash, ascend_requested;
 } Session;
+
+static const char *input_name(InputSource source)
+{
+    static const char *names[] = {"system", "keyboard", "xbox", "mouse"};
+    return names[source];
+}
+
+static const char *json_bool(bool value) { return value ? "true" : "false"; }
+
+static void log_close(Session *s, bool failed)
+{
+    if (!s->log.file) return;
+    if (fclose(s->log.file) != 0 || failed)
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "Run log write failed; logging disabled.");
+    s->log.file = NULL;
+    s->game.trace = NULL;
+    s->game.trace_context = NULL;
+}
+
+static void log_flush(Session *s)
+{
+    if (!s->log.file || !s->log.dirty) return;
+    if (fflush(s->log.file) != 0) log_close(s, true);
+    s->log.dirty = false;
+    s->log.flush_at = SDL_GetTicks64() + LOG_FLUSH_MS;
+}
+
+static void log_event(Session *s, const char *event, const char *fields, ...) SDL_PRINTF_VARARG_FUNC(3);
+
+static void log_event(Session *s, const char *event, const char *fields, ...)
+{
+    FILE *file = s->log.file;
+    if (!file) return;
+    bool in_match = s->game.phase != GAME_READY;
+    bool ok = fprintf(file, "{\"event\":\"%s\",\"match\":%u,\"tick\":%" PRIu64, event,
+        in_match ? s->log.match : 0u, in_match ? s->log.tick : UINT64_C(0)) >= 0;
+    if (ok && fields) {
+        va_list args;
+        va_start(args, fields);
+        ok = fputc(',', file) != EOF && vfprintf(file, fields, args) >= 0;
+        va_end(args);
+    }
+    if (!ok || fputs("}\n", file) == EOF) log_close(s, true);
+    else s->log.dirty = true;
+}
+
+static bool log_directory(char path[LOG_PATH_CAP])
+{
+    char *base = SDL_GetBasePath();
+    if (!base) return false;
+    size_t length = strlen(base), root = length;
+    bool ok = length < LOG_PATH_CAP - 32;
+    if (ok) {
+        for (size_t n = length; n > 0; --n) {
+            if (base[n - 1] != '/' && base[n - 1] != '\\') continue;
+            snprintf(path, LOG_PATH_CAP, "%.*ssrc/game/game.c", (int)n, base);
+            SDL_RWops *probe = SDL_RWFromFile(path, "rb");
+            if (!probe) continue;
+            SDL_RWclose(probe);
+            root = n;
+            break;
+        }
+        snprintf(path, LOG_PATH_CAP, "%.*slog", (int)root, base);
+    }
+    SDL_free(base);
+    return ok;
+}
+
+static int make_log_directory(const char *path)
+{
+#ifdef _WIN32
+    wchar_t *wide = (wchar_t *)SDL_iconv_string("UTF-16LE", "UTF-8", path, strlen(path) + 1);
+    if (!wide) { errno = EINVAL; return -1; }
+    int result = _wmkdir(wide), error = errno;
+    SDL_free(wide);
+    errno = error;
+    return result;
+#else
+    return mkdir(path, 0700);
+#endif
+}
+
+static FILE *create_log_file(const char *path)
+{
+#ifdef _WIN32
+    wchar_t *wide = (wchar_t *)SDL_iconv_string("UTF-16LE", "UTF-8", path, strlen(path) + 1);
+    if (!wide) { errno = EINVAL; return NULL; }
+    FILE *file = _wfopen(wide, L"wbx");
+    int error = errno;
+    SDL_free(wide);
+    errno = error;
+    return file;
+#else
+    return fopen(path, "wbx");
+#endif
+}
+
+static bool log_open(Session *s, const char *dir, const char *prefix, char path[LOG_PATH_CAP])
+{
+    if (!dir[0]) return false;
+    char last = dir[strlen(dir) - 1];
+    const char *sep = last == '/' || last == '\\' ? "" : "/";
+    time_t now = time(NULL);
+    const struct tm *utc = gmtime(&now);
+    char stamp[24] = "unknown-time";
+    if (utc) strftime(stamp, sizeof stamp, "%Y%m%dT%H%M%SZ", utc);
+    uint32_t nonce = (uint32_t)SDL_GetPerformanceCounter();
+    for (unsigned i = 0; i < 16; ++i) {
+        int count = snprintf(path, LOG_PATH_CAP, "%s%s%s-%s-%08" PRIx32 "-%02u.jsonl", dir, sep, prefix, stamp, nonce, i);
+        if (count < 0 || count >= LOG_PATH_CAP) break;
+        s->log.file = create_log_file(path);
+        if (s->log.file || errno != EEXIST) break;
+    }
+    if (!s->log.file) return false;
+    setvbuf(s->log.file, NULL, _IOFBF, 16384);
+    log_event(s, "session_start", "\"schema\":1,\"tick_hz\":%d,\"dash_cost\":%.0f,\"dash_min_energy\":%.0f,"
+        "\"dash_damage_multiplier\":%.0f", GAME_HZ, DASH_COST, UNSAFE_ENERGY, DASH_DAMAGE_MULTIPLIER);
+    log_flush(s);
+    return s->log.file != NULL;
+}
+
+static bool log_session_start(Session *s, const char *prefix, char path[LOG_PATH_CAP])
+{
+    char dir[LOG_PATH_CAP] = {0};
+    if (log_directory(dir) && (make_log_directory(dir) == 0 || errno == EEXIST) && log_open(s, dir, prefix, path))
+        return true;
+    SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "Could not open a run log in %s; playing without logging.",
+        dir[0] ? dir : "log/");
+    return false;
+}
+
+static const char *trace_result(TraceResult result)
+{
+    static const char *names[] = {"accepted", "stunned", "already_dashing", "not_enough_stamina", "unsafe_stamina",
+        "blocked", "no_opening", "out_of_range", "interrupted"};
+    return names[result];
+}
+
+static void log_game_trace(void *context, const GameTrace *e)
+{
+    Session *s = context;
+    const Game *g = &s->game;
+    const Pig *pig = e->rival ? &g->boss : &g->player;
+    const char *actor = e->rival ? "rival" : "player";
+    float weight = e->rival ? g->boss_weight : g->weight;
+    static const char *impact_names[] = {"none", "graze", "direct", "wall", "stagger", "combo", "royal", "break"};
+    switch (e->kind) {
+    case TRACE_DASH_AIM:
+        log_event(s, "dash_aim", "\"actor\":\"%s\",\"distance\":%.4f,\"energy\":%.4f", actor, e->aim_distance, pig->energy);
+        break;
+    case TRACE_DASH:
+        log_event(s, "dash", "\"actor\":\"%s\",\"source\":\"%s\",\"result\":\"%s\",\"energy_cost\":%.4f,"
+            "\"energy_after\":%.4f,\"weight\":%.4f,\"royal\":%s", actor, e->rival ? "ai" : input_name(s->dash_source),
+            trace_result(e->dash.result), e->dash.cost, e->dash.energy, weight, json_bool(!e->rival && g->ascended));
+        break;
+    case TRACE_HIT: {
+        const Impact *hit = &e->hit.impact;
+        const Pig *attacker = e->rival ? &g->player : &g->boss;
+        float dash_cost = hit->kind == IMPACT_HIT || hit->kind == IMPACT_GRAZE ? attacker->dash_spent : 0;
+        log_event(s, "hit", "\"attacker\":\"%s\",\"target\":\"%s\",\"kind\":\"%s\",\"clash\":%s,\"combo\":%u,\"source\":\"%s\","
+            "\"dash_cost\":%.4f,\"energy_requested\":%.4f,\"energy_loss\":%.4f,\"energy_after\":%.4f,\"pending_loss\":%.4f,"
+            "\"attacker_weight\":%.4f,\"target_weight\":%.4f,\"strength\":%.4f,\"x\":%.4f,\"y\":%.4f",
+            e->rival ? "player" : "rival", actor, impact_names[hit->kind], json_bool(e->hit.clash), hit->combo,
+            hit->combo ? input_name(s->combo_source) : "simulation", dash_cost, e->hit.requested, hit->energy_loss,
+            pig->energy, e->hit.pending_loss, e->rival ? g->weight : g->boss_weight, weight, e->hit.strength, hit->pos.x, hit->pos.y);
+        break;
+    }
+    case TRACE_TERRAIN:
+        log_event(s, "terrain", "\"actor\":\"%s\",\"kind\":\"%s\",\"slot\":%d,\"obstacle\":\"%s\",\"speed\":%.4f,"
+            "\"weight_loss\":%.4f,\"weight_after\":%.4f,\"pending_loss\":%.4f,\"opening_s\":%.4f",
+            actor, impact_names[e->terrain.kind], e->terrain.slot, g->obstacles[e->terrain.slot].tree ? "tree" : "rock",
+            e->terrain.speed, e->terrain.weight_loss, weight, e->terrain.pending_loss, e->terrain.opening);
+        break;
+    case TRACE_MEAL: {
+        static const char *food[] = {"berry", "apple", "acorn"};
+        log_event(s, "meal", "\"actor\":\"%s\",\"slot\":%d,\"food\":\"%s\",\"energy_gain\":%.4f,\"pending_gain\":%.4f",
+            actor, e->meal.slot, food[e->meal.kind], e->meal.energy_gain, e->meal.pending_gain);
+        break;
+    }
+    case TRACE_COMBO_REJECTED:
+        log_event(s, "combo_rejected", "\"source\":\"%s\",\"reason\":\"%s\"", input_name(s->combo_source),
+            trace_result(e->combo_rejection));
+        break;
+    case TRACE_ASCENDED:
+        log_event(s, "ascended", "\"trigger\":\"%s\",\"weight\":%.4f,\"energy\":%.4f",
+            s->ascend_requested ? "shortcut" : "growth", weight, pig->energy);
+        break;
+    }
+}
+
+static void log_state(Session *s)
+{
+    const Game *g = &s->game;
+    static const char *modes[] = {"forage", "press", "aim", "dash", "recover", "eat"};
+    log_event(s, "state", "\"player\":{\"energy\":%.4f,\"weight\":%.4f,\"pending\":%.4f,\"x\":%.4f,\"y\":%.4f,\"opening_s\":%.4f},"
+        "\"rival\":{\"energy\":%.4f,\"weight\":%.4f,\"pending\":%.4f,\"x\":%.4f,\"y\":%.4f,\"opening_s\":%.4f,\"mode\":\"%s\"},"
+        "\"royal\":%s,\"combo\":%u", g->player.energy, g->weight, g->pending, g->player.pos.x, g->player.pos.y,
+        g->player.counter_window, g->boss.energy, g->boss_weight, g->boss_pending, g->boss.pos.x, g->boss.pos.y,
+        g->boss.counter_window, modes[g->boss_mode], json_bool(g->ascended), g->combo_count);
+}
+
+static void log_match_end(Session *s, const char *reason)
+{
+    if (!s->log.file) return;
+    const Game *g = &s->game;
+    log_state(s);
+    log_event(s, "match_end", "\"outcome\":\"%s\",\"reason\":\"%s\",\"meals\":%d,\"hits_taken\":%d",
+        g->phase == GAME_WON ? "won" : g->phase == GAME_LOST ? "lost" : "abandoned", reason, g->meals, g->hits);
+    log_flush(s);
+}
+
+static void log_move(Session *s, Vec2 move, unsigned sources)
+{
+    static const char *names[] = {"none", "keyboard", "xbox", "mixed"};
+    if (move.x == s->log.move.x && move.y == s->log.move.y && sources == s->log.move_sources) return;
+    s->log.move = move;
+    s->log.move_sources = sources;
+    log_event(s, "move", "\"source\":\"%s\",\"x\":%d,\"y\":%d", names[sources], (int)move.x, (int)move.y);
+}
+
+static void log_action(Session *s, const char *action, InputSource source, const char *result)
+{
+    log_event(s, "action", "\"action\":\"%s\",\"source\":\"%s\",\"result\":\"%s\"", action, input_name(source), result);
+}
 
 enum { IMPACT_AUDIO_RATE = 24000, AUDIO_ASCEND = IMPACT_BREAK + 1, AUDIO_WIN, AUDIO_CLIP_SAMPLES = 18000 };
 
@@ -113,9 +364,24 @@ static Control movement_control(SDL_Scancode scan, SDL_Keycode key)
     }
 }
 
+static void set_prompt(Session *s, InputSource source)
+{
+    SceneInput next = source == INPUT_XBOX ? SCENE_XBOX : SCENE_KEYBOARD_MOUSE;
+    if (s->view.input == next) return;
+    s->view.input = next;
+    log_event(s, "prompt", "\"mode\":\"%s\",\"source\":\"%s\"", next == SCENE_XBOX ? "xbox" : "keyboard_mouse", input_name(source));
+}
+
 static void reset_run(Session *s)
 {
     game_reset(&s->game, s->seed);
+    if (s->log.file) {
+        s->game.trace = log_game_trace;
+        s->game.trace_context = s;
+    }
+    s->log.tick = 0;
+    s->log.move = (Vec2){0};
+    s->log.move_sources = 0;
     effects_reset(&s->effects, &s->game);
     if (s->audio) SDL_ClearQueuedAudio(s->audio);
     s->paused = s->dash = s->ascend_requested = false;
@@ -129,6 +395,11 @@ static void begin_run(Session *s)
     game_begin(&s->game);
     /* The intro is visual only: movement and charge inputs work immediately. */
     s->view.intro_remaining = SCENE_INTRO_TIME;
+    if (s->log.file) {
+        ++s->log.match;
+        log_event(s, "match_start", "\"seed\":%" PRIu32 ",\"language\":\"%s\"", s->seed, s->language == SCENE_ZH ? "zh" : "en");
+        log_state(s);
+    }
 }
 
 static void next_menu(Session *s)
@@ -139,8 +410,162 @@ static void next_menu(Session *s)
 
 static void new_run(Session *s)
 {
+    if (s->game.phase == GAME_RUNNING) log_match_end(s, "restart");
     next_menu(s);
     begin_run(s);
+}
+
+static void start_from(Session *s, InputSource source)
+{
+    log_action(s, "start", source, "applied");
+    begin_run(s);
+}
+
+static void restart_from(Session *s, InputSource source)
+{
+    log_action(s, "restart", source, "applied");
+    new_run(s);
+}
+
+static void toggle_language(Session *s, InputSource source)
+{
+    s->language = s->language == SCENE_ZH ? SCENE_EN : SCENE_ZH;
+    log_event(s, "language", "\"source\":\"%s\",\"language\":\"%s\"", input_name(source), s->language == SCENE_ZH ? "zh" : "en");
+}
+
+static void set_paused(Session *s, bool paused, InputSource source)
+{
+    if (s->game.phase != GAME_RUNNING || s->paused == paused) return;
+    s->paused = paused;
+    s->dash = s->ascend_requested = false;
+    s->follow_ups = 0;
+    if (paused) {
+        s->view.intro_remaining = 0;
+        if (s->audio) SDL_ClearQueuedAudio(s->audio);
+    }
+    log_action(s, paused ? "pause" : "resume", source, "applied");
+}
+
+static void request_dash(Session *s, InputSource source)
+{
+    log_action(s, "dash", source, s->dash ? "coalesced" : "queued");
+    if (s->dash) return;
+    s->dash = true;
+    s->dash_source = source;
+}
+
+static void request_combo(Session *s, InputSource source)
+{
+    if (s->game.phase != GAME_RUNNING) return;
+    const char *result = "queued";
+    if (s->paused) result = "paused";
+    else if (!game_follow_up_unlocked(&s->game)) result = "no_opening";
+    else if (s->follow_ups >= FOLLOW_QUEUE_SIZE) result = "queue_full";
+    else s->follow_sources[s->follow_ups++] = source;
+    log_action(s, "combo", source, result);
+}
+
+static void confirm_from(Session *s, InputSource source)
+{
+    if (s->game.phase == GAME_READY) start_from(s, source);
+    else if (s->game.phase == GAME_LOST ||
+        (s->game.phase == GAME_WON && s->view.victory_time >= SCENE_VICTORY_TIME)) {
+        log_action(s, "return_to_menu", source, "applied");
+        next_menu(s);
+    } else if (s->game.phase == GAME_RUNNING) {
+        if (s->paused) set_paused(s, false, source);
+        else if (source == INPUT_XBOX) request_dash(s, source);
+        else request_combo(s, source);
+    }
+}
+
+static void clear_controller_state(Session *s)
+{
+    s->controller_buttons = 0;
+    s->stick_x = s->stick_y = 0;
+}
+
+static void close_controller(Session *s)
+{
+    if (s->controller) SDL_GameControllerClose(s->controller);
+    s->controller = NULL;
+    s->controller_id = -1;
+    clear_controller_state(s);
+}
+
+static void open_controller(Session *s, int index)
+{
+    if (s->controller || !SDL_IsGameController(index)) return;
+    SDL_GameController *controller = SDL_GameControllerOpen(index);
+    if (!controller) return;
+    SDL_Joystick *joystick = SDL_GameControllerGetJoystick(controller);
+    SDL_JoystickID id = joystick ? SDL_JoystickInstanceID(joystick) : -1;
+    if (id < 0) {
+        SDL_GameControllerClose(controller);
+        return;
+    }
+    s->controller = controller;
+    s->controller_id = id;
+    log_event(s, "controller", "\"connected\":true");
+}
+
+static void find_controller(Session *s)
+{
+    int count = SDL_NumJoysticks();
+    for (int i = 0; i < count && !s->controller; ++i) open_controller(s, i);
+}
+
+static void controller_device_event(Session *s, const SDL_ControllerDeviceEvent *device)
+{
+    if (device->type == SDL_CONTROLLERDEVICEADDED) open_controller(s, device->which);
+    else if (s->controller && device->which == s->controller_id) {
+        close_controller(s);
+        log_event(s, "controller", "\"connected\":false");
+        if (s->view.input == SCENE_XBOX) set_prompt(s, INPUT_SYSTEM);
+        find_controller(s);
+    }
+}
+
+static bool controller_button_held(const Session *s, SDL_GameControllerButton button)
+{
+    return (s->controller_buttons & (UINT32_C(1) << button)) != 0;
+}
+
+static void controller_button_event(Session *s, const SDL_ControllerButtonEvent *button)
+{
+    if (!s->controller || button->which != s->controller_id || button->button >= SDL_CONTROLLER_BUTTON_MAX) return;
+    Uint32 bit = UINT32_C(1) << button->button;
+    if (button->state != SDL_PRESSED) {
+        s->controller_buttons &= ~bit;
+        return;
+    }
+    if (s->controller_buttons & bit) return;
+    s->controller_buttons |= bit;
+    switch (button->button) {
+    case SDL_CONTROLLER_BUTTON_A: set_prompt(s, INPUT_XBOX); confirm_from(s, INPUT_XBOX); break;
+    case SDL_CONTROLLER_BUTTON_X: set_prompt(s, INPUT_XBOX); request_combo(s, INPUT_XBOX); break;
+    case SDL_CONTROLLER_BUTTON_START: set_prompt(s, INPUT_XBOX); set_paused(s, !s->paused, INPUT_XBOX); break;
+    case SDL_CONTROLLER_BUTTON_Y: set_prompt(s, INPUT_XBOX); toggle_language(s, INPUT_XBOX); break;
+    case SDL_CONTROLLER_BUTTON_BACK: set_prompt(s, INPUT_XBOX); restart_from(s, INPUT_XBOX); break;
+    case SDL_CONTROLLER_BUTTON_DPAD_UP: case SDL_CONTROLLER_BUTTON_DPAD_DOWN:
+    case SDL_CONTROLLER_BUTTON_DPAD_LEFT: case SDL_CONTROLLER_BUTTON_DPAD_RIGHT:
+        set_prompt(s, INPUT_XBOX);
+        break;
+    default: break;
+    }
+}
+
+static void controller_axis_event(Session *s, const SDL_ControllerAxisEvent *axis)
+{
+    if (!s->controller || axis->which != s->controller_id) return;
+    int *direction = axis->axis == SDL_CONTROLLER_AXIS_LEFTX ? &s->stick_x :
+        axis->axis == SDL_CONTROLLER_AXIS_LEFTY ? &s->stick_y : NULL;
+    if (!direction) return;
+    const int engage = 8192, release = 6144;
+    int next = axis->value > engage || (*direction > 0 && axis->value > release) ? 1 :
+        axis->value < -engage || (*direction < 0 && axis->value < -release) ? -1 : 0;
+    if (next != 0 && next != *direction) set_prompt(s, INPUT_XBOX);
+    *direction = next;
 }
 
 static void view_step(Session *s, float elapsed)
@@ -153,19 +578,30 @@ static void view_step(Session *s, float elapsed)
 
 static void handle_event(Session *s, const SDL_Event *event)
 {
+    if (event->type == SDL_CONTROLLERDEVICEADDED || event->type == SDL_CONTROLLERDEVICEREMOVED) {
+        controller_device_event(s, &event->cdevice);
+        return;
+    }
+    if (event->type == SDL_CONTROLLERBUTTONDOWN || event->type == SDL_CONTROLLERBUTTONUP) {
+        controller_button_event(s, &event->cbutton);
+        return;
+    }
+    if (event->type == SDL_CONTROLLERAXISMOTION) {
+        controller_axis_event(s, &event->caxis);
+        return;
+    }
     if (event->type == SDL_QUIT) s->quit = true;
     if (event->type == SDL_WINDOWEVENT && event->window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
         memset(s->held, 0, sizeof s->held);
+        clear_controller_state(s);
         s->dash = s->ascend_requested = false;
         s->follow_ups = 0;
-        if (s->game.phase == GAME_RUNNING) {
-            s->paused = true;
-            s->view.intro_remaining = 0;
-            if (s->audio) SDL_ClearQueuedAudio(s->audio);
-        }
+        set_paused(s, true, INPUT_SYSTEM);
     }
-    if (event->type == SDL_MOUSEBUTTONDOWN && event->button.button == SDL_BUTTON_LEFT &&
-        s->game.phase == GAME_READY) begin_run(s);
+    if (event->type == SDL_MOUSEBUTTONDOWN && event->button.button == SDL_BUTTON_LEFT) {
+        set_prompt(s, INPUT_MOUSE);
+        if (s->game.phase == GAME_READY) start_from(s, INPUT_MOUSE);
+    }
     if (event->type != SDL_KEYDOWN && event->type != SDL_KEYUP) return;
     SDL_Scancode scan = event->key.keysym.scancode;
     SDL_Keycode key = event->key.keysym.sym;
@@ -177,28 +613,30 @@ static void handle_event(Session *s, const SDL_Event *event)
     }
     if (event->key.repeat) return;
     if (scan == SDL_SCANCODE_F2 || key == SDLK_F2) {
-        s->language = s->language == SCENE_ZH ? SCENE_EN : SCENE_ZH;
+        set_prompt(s, INPUT_KEYBOARD);
+        toggle_language(s, INPUT_KEYBOARD);
         return;
     }
     if (scan == SDL_SCANCODE_ESCAPE || key == SDLK_ESCAPE) {
-        if (s->game.phase == GAME_RUNNING) {
-            s->paused = !s->paused;
-            s->dash = s->ascend_requested = false;
-            s->follow_ups = 0;
-            if (s->paused) {
-                s->view.intro_remaining = 0;
-                if (s->audio) SDL_ClearQueuedAudio(s->audio);
-            }
-        } else s->quit = true;
+        set_prompt(s, INPUT_KEYBOARD);
+        if (s->game.phase == GAME_RUNNING) set_paused(s, !s->paused, INPUT_KEYBOARD);
+        else s->quit = true;
         return;
     }
     if (scan == SDL_SCANCODE_R || key == SDLK_r) {
-        new_run(s);
+        set_prompt(s, INPUT_KEYBOARD);
+        restart_from(s, INPUT_KEYBOARD);
         return;
     }
     if (scan == SDL_SCANCODE_F9 || key == SDLK_F9) {
-        if (s->game.phase == GAME_READY) begin_run(s);
-        if (s->game.phase == GAME_RUNNING && !s->paused && !s->game.ascended) s->ascend_requested = true;
+        if (s->game.phase == GAME_READY) {
+            set_prompt(s, INPUT_KEYBOARD);
+            start_from(s, INPUT_KEYBOARD);
+        }
+        if (s->game.phase == GAME_RUNNING && !s->paused && !s->game.ascended) {
+            set_prompt(s, INPUT_KEYBOARD);
+            s->ascend_requested = true;
+        }
         return;
     }
     if (scan == SDL_SCANCODE_RETURN || scan == SDL_SCANCODE_KP_ENTER || key == SDLK_RETURN || key == SDLK_KP_ENTER) {
@@ -206,18 +644,20 @@ static void handle_event(Session *s, const SDL_Event *event)
             if (s->held[slot] == KEY_FOLLOW_UP) return;
             s->held[slot] = KEY_FOLLOW_UP;
         }
-        if (s->game.phase == GAME_READY) begin_run(s);
-        else if (s->game.phase == GAME_LOST || (s->game.phase == GAME_WON && s->view.victory_time >= SCENE_VICTORY_TIME)) next_menu(s);
-        else if (s->game.phase == GAME_RUNNING) {
-            if (s->paused) s->paused = false;
-            else if (game_follow_up_unlocked(&s->game) && s->follow_ups < 8) ++s->follow_ups;
-        }
+        set_prompt(s, INPUT_KEYBOARD);
+        confirm_from(s, INPUT_KEYBOARD);
         return;
     }
     Control control = movement_control(scan, key);
+    if (control == KEY_NONE || (valid_slot && s->held[slot] == control)) return;
     if (valid_slot) s->held[slot] = control;
-    if (control >= KEY_UP && control <= KEY_RIGHT && s->game.phase == GAME_READY) begin_run(s);
-    if (control == KEY_DASH && s->game.phase == GAME_RUNNING && !s->paused) s->dash = true;
+    if (control >= KEY_UP && control <= KEY_RIGHT) {
+        set_prompt(s, INPUT_KEYBOARD);
+        if (s->game.phase == GAME_READY) start_from(s, INPUT_KEYBOARD);
+    } else if (control == KEY_DASH && s->game.phase == GAME_RUNNING && !s->paused) {
+        set_prompt(s, INPUT_KEYBOARD);
+        request_dash(s, INPUT_KEYBOARD);
+    }
 }
 
 static void poll_events(Session *s)
@@ -236,17 +676,45 @@ static void simulation_step(Session *s)
     if (s->game.phase != GAME_RUNNING) return;
     bool controls[KEY_FOLLOW_UP + 1] = {0};
     for (int i = 0; i < SDL_NUM_SCANCODES; ++i) controls[s->held[i]] = true;
+    bool keyboard_move = controls[KEY_UP] || controls[KEY_DOWN] || controls[KEY_LEFT] || controls[KEY_RIGHT];
+    bool up = s->stick_y < 0 || controller_button_held(s, SDL_CONTROLLER_BUTTON_DPAD_UP);
+    bool down = s->stick_y > 0 || controller_button_held(s, SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+    bool left = s->stick_x < 0 || controller_button_held(s, SDL_CONTROLLER_BUTTON_DPAD_LEFT);
+    bool right = s->stick_x > 0 || controller_button_held(s, SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
+    bool controller_move = up || down || left || right;
+    controls[KEY_UP] = controls[KEY_UP] || up;
+    controls[KEY_DOWN] = controls[KEY_DOWN] || down;
+    controls[KEY_LEFT] = controls[KEY_LEFT] || left;
+    controls[KEY_RIGHT] = controls[KEY_RIGHT] || right;
     Vec2 move = {(float)(controls[KEY_RIGHT] - controls[KEY_LEFT]), (float)(controls[KEY_DOWN] - controls[KEY_UP])};
+    if (s->log.file) {
+        ++s->log.tick;
+        log_move(s, move, (keyboard_move ? 1u : 0u) | (controller_move ? 2u : 0u));
+        if (s->ascend_requested) log_event(s, "ascend_request", "\"source\":\"keyboard\"");
+    }
     bool evolved = s->game.ascended;
     unsigned broken = s->effects.broken_mask;
     bool follow_up = s->follow_ups > 0;
-    if (follow_up) --s->follow_ups;
+    if (follow_up) {
+        s->combo_source = s->follow_sources[0];
+        --s->follow_ups;
+        memmove(s->follow_sources, s->follow_sources + 1, s->follow_ups * sizeof s->follow_sources[0]);
+    }
     if (s->ascend_requested) s->game.weight = GOAL_WEIGHT;
     game_step(&s->game, (GameInput){.move = move, .dash = s->dash, .follow_up = follow_up});
-    if (!game_follow_up_unlocked(&s->game)) s->follow_ups = 0;
+    if (!game_follow_up_unlocked(&s->game) && s->follow_ups) {
+        log_event(s, "combo_discarded", "\"count\":%u", s->follow_ups);
+        s->follow_ups = 0;
+    }
     effects_step(&s->effects, &s->game);
     evolved = !evolved && s->game.ascended;
     bool won = s->game.phase == GAME_WON;
+    if (s->log.file) {
+        if (s->game.phase != GAME_RUNNING) {
+            static const char *reasons[] = {"none", "player_exhausted", "ring_out", "rival_exhausted"};
+            log_match_end(s, reasons[s->game.end]);
+        } else if (evolved || s->log.tick % GAME_HZ == 0) log_state(s);
+    }
     if (evolved || won) s->view.intro_remaining = 0;
     impact_sound(s, evolved, won, s->effects.broken_mask & ~broken);
     s->dash = s->ascend_requested = false;
@@ -259,6 +727,30 @@ static bool push_key(Uint32 type, SDL_Scancode scan, SDL_Keycode key)
         .keysym = {.scancode = scan, .sym = key}
     }};
     return SDL_PushEvent(&event) == 1;
+}
+
+static bool push_controller_button(SDL_JoystickID id, Uint32 type, SDL_GameControllerButton button)
+{
+    SDL_Event event = {.cbutton = {
+        .type = type, .which = id, .button = (Uint8)button,
+        .state = type == SDL_CONTROLLERBUTTONDOWN ? SDL_PRESSED : SDL_RELEASED
+    }};
+    return SDL_PushEvent(&event) == 1;
+}
+
+static bool tap_controller(const Session *s, SDL_GameControllerButton button)
+{
+    return push_controller_button(s->controller_id, SDL_CONTROLLERBUTTONDOWN, button) &&
+        push_controller_button(s->controller_id, SDL_CONTROLLERBUTTONUP, button);
+}
+
+static bool virtual_axis(Session *s, Sint16 value)
+{
+    SDL_Joystick *joystick = SDL_GameControllerGetJoystick(s->controller);
+    if (!joystick || SDL_JoystickSetVirtualAxis(joystick, SDL_CONTROLLER_AXIS_LEFTX, value) != 0) return false;
+    SDL_GameControllerUpdate();
+    poll_events(s);
+    return true;
 }
 
 static void smoke_layout(Game *g)
@@ -300,6 +792,111 @@ static bool king_shortcut_input_test(void)
             s.effects.ascension_remaining != 0) return false;
     }
     return true;
+}
+
+static bool controller_smoke_controls(Session *s)
+{
+    if (!s->controller || s->view.input != SCENE_KEYBOARD_MOUSE) return false;
+    if (!push_controller_button(-1, SDL_CONTROLLERBUTTONDOWN, SDL_CONTROLLER_BUTTON_A) ||
+        !tap_controller(s, SDL_CONTROLLER_BUTTON_B) || !virtual_axis(s, 4000) ||
+        s->view.input != SCENE_KEYBOARD_MOUSE || s->game.phase != GAME_READY || s->stick_x != 0)
+        return SDL_SetError("Inactive devices, unmapped buttons or stick drift switched prompts") == 0;
+    if (!virtual_axis(s, -16000) || s->view.input != SCENE_XBOX || s->game.phase != GAME_READY || s->stick_x != -1)
+        return SDL_SetError("A virtual stick did not switch the menu to Xbox prompts") == 0;
+
+    if (!push_key(SDL_KEYDOWN, SDL_SCANCODE_F2, SDLK_F2) || !virtual_axis(s, -7900) ||
+        s->view.input != SCENE_KEYBOARD_MOUSE || s->stick_x != -1 || s->language != SCENE_EN ||
+        !virtual_axis(s, -9500) || s->view.input != SCENE_KEYBOARD_MOUSE ||
+        !virtual_axis(s, 0) || s->stick_x != 0 || s->view.input != SCENE_KEYBOARD_MOUSE)
+        return SDL_SetError("Held stick reclaimed Xbox prompts after keyboard input") == 0;
+    if (!virtual_axis(s, 16000) || s->view.input != SCENE_XBOX || !virtual_axis(s, 0)) return false;
+    smoke_motion_lane(&s->game);
+    if (!tap_controller(s, SDL_CONTROLLER_BUTTON_A)) return false;
+    poll_events(s);
+    if (s->game.phase != GAME_RUNNING || s->view.input != SCENE_XBOX) return false;
+
+    SDL_Event click = {.button = {.type = SDL_MOUSEBUTTONDOWN, .button = SDL_BUTTON_LEFT}};
+    if (SDL_PushEvent(&click) != 1) return false;
+    poll_events(s);
+    if (s->view.input != SCENE_KEYBOARD_MOUSE) return false;
+    if (!push_controller_button(s->controller_id, SDL_CONTROLLERBUTTONDOWN, SDL_CONTROLLER_BUTTON_DPAD_UP)) return false;
+    poll_events(s);
+    for (int i = 0; i < 16; ++i) simulation_step(s);
+    if (s->view.input != SCENE_XBOX || s->game.player.drive.y >= -.5f) return false;
+    if (!push_controller_button(s->controller_id, SDL_CONTROLLERBUTTONUP, SDL_CONTROLLER_BUTTON_DPAD_UP) ||
+        !tap_controller(s, SDL_CONTROLLER_BUTTON_A)) return false;
+    poll_events(s);
+    simulation_step(s);
+    if (s->game.player.dash <= 0) return false;
+
+    s->game.player.pos = (Vec2){0, 0};
+    s->game.player.drive = (Vec2){0};
+    s->game.player.dash = 0;
+    s->game.boss.pos = (Vec2){1.3f, 0};
+    s->game.boss.stun = 10;
+    s->game.boss.counter_window = TERRAIN_OPENING_TIME;
+    float energy = s->game.boss.energy;
+    if (!tap_controller(s, SDL_CONTROLLER_BUTTON_X)) return false;
+    poll_events(s);
+    simulation_step(s);
+    if (s->game.combo_count != 1 || energy - s->game.boss.energy < 11) return false;
+
+    if (!tap_controller(s, SDL_CONTROLLER_BUTTON_START)) return false;
+    poll_events(s);
+    if (!s->paused || s->view.input != SCENE_XBOX || !tap_controller(s, SDL_CONTROLLER_BUTTON_A)) return false;
+    poll_events(s);
+    if (s->paused || s->dash || s->view.input != SCENE_XBOX) return false;
+
+    if (!push_controller_button(s->controller_id, SDL_CONTROLLERBUTTONDOWN, SDL_CONTROLLER_BUTTON_Y) ||
+        !push_controller_button(s->controller_id, SDL_CONTROLLERBUTTONDOWN, SDL_CONTROLLER_BUTTON_Y) ||
+        !push_controller_button(s->controller_id, SDL_CONTROLLERBUTTONUP, SDL_CONTROLLER_BUTTON_Y)) return false;
+    poll_events(s);
+    if (s->language != SCENE_ZH) return false;
+
+    uint32_t seed = s->seed;
+    if (!tap_controller(s, SDL_CONTROLLER_BUTTON_BACK)) return false;
+    poll_events(s);
+    if (s->seed != seed + 1 || s->game.time != 0 || s->game.phase != GAME_RUNNING || s->view.input != SCENE_XBOX)
+        return false;
+    smoke_motion_lane(&s->game);
+    Vec2 start = s->game.player.pos;
+    if (!virtual_axis(s, 16000)) return false;
+    for (int i = 0; i < 16; ++i) simulation_step(s);
+    if (s->game.player.pos.x - start.x < .1f || !virtual_axis(s, 0)) return false;
+
+    for (int phase = GAME_WON; phase <= GAME_LOST; ++phase) {
+        s->game.phase = (GamePhase)phase;
+        s->view.victory_time = 0;
+        seed = s->seed;
+        if (phase == GAME_WON) {
+            if (!tap_controller(s, SDL_CONTROLLER_BUTTON_A)) return false;
+            poll_events(s);
+            if (s->game.phase != GAME_WON || s->seed != seed) return false;
+            view_step(s, SCENE_VICTORY_TIME);
+        }
+        if (!tap_controller(s, SDL_CONTROLLER_BUTTON_A)) return false;
+        poll_events(s);
+        if (s->game.phase != GAME_READY || s->seed != seed + 1 || s->view.input != SCENE_XBOX) return false;
+    }
+    return virtual_axis(s, 16000) && s->stick_x == 1;
+}
+
+static bool controller_smoke_test(void)
+{
+    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+    int device = SDL_JoystickAttachVirtual(SDL_JOYSTICK_TYPE_GAMECONTROLLER, SDL_CONTROLLER_AXIS_MAX, SDL_CONTROLLER_BUTTON_MAX, 0);
+    if (device < 0) return false;
+    Session s = {.seed = 1};
+    reset_run(&s);
+    open_controller(&s, device);
+    poll_events(&s);
+    bool ok = controller_smoke_controls(&s);
+    SDL_JoystickID id = s.controller_id;
+    if (SDL_JoystickDetachVirtual(device) != 0) ok = false;
+    poll_events(&s);
+    ok = ok && s.controller_id != id && s.view.input == SCENE_KEYBOARD_MOUSE && s.stick_x == 0 && s.stick_y == 0;
+    close_controller(&s);
+    return ok;
 }
 
 static bool input_smoke_test(void)
@@ -426,7 +1023,7 @@ static bool input_smoke_test(void)
     for (int phase = GAME_WON; phase <= GAME_LOST; ++phase) {
         s.game.phase = (GamePhase)phase;
         s.game.ascended = phase == GAME_WON;
-        s.game.end = s.game.ascended ? END_RIVAL_EXHAUSTED : END_EXHAUSTED;
+        s.game.end = phase == GAME_WON ? END_RIVAL_EXHAUSTED : END_EXHAUSTED;
         s.game.time = 30;
         s.game.meals = 2;
         uint32_t seed = s.seed;
@@ -453,7 +1050,138 @@ static bool input_smoke_test(void)
         view_step(&s, SCENE_INTRO_TIME);
         if (s.view.intro_remaining != 0 || s.game.time != 0 || s.follow_ups != 0) return false;
     }
-    return true;
+
+    return controller_smoke_test();
+}
+
+static int exercise_log_sample(Session *s)
+{
+    reset_run(s);
+    Game *g = &s->game;
+    smoke_motion_lane(g);
+    start_from(s, INPUT_KEYBOARD);
+    g->player.energy = 40;
+    request_dash(s, INPUT_KEYBOARD);
+    simulation_step(s);
+    g->player.energy = 15;
+    request_dash(s, INPUT_KEYBOARD);
+    simulation_step(s);
+    g->player.energy = UNSAFE_ENERGY;
+    s->held[SDL_SCANCODE_D] = KEY_RIGHT;
+    request_dash(s, INPUT_KEYBOARD);
+    simulation_step(s);
+
+    s->held[SDL_SCANCODE_D] = KEY_NONE;
+    g->player.pos = (Vec2){0, 0};
+    g->player.drive = (Vec2){0};
+    g->player.dash = 0;
+    g->boss.pos = (Vec2){1.3f, 0};
+    set_prompt(s, INPUT_XBOX);
+    request_combo(s, INPUT_XBOX);
+    g->boss.counter_window = TERRAIN_OPENING_TIME;
+    request_combo(s, INPUT_XBOX);
+    set_prompt(s, INPUT_KEYBOARD);
+    request_combo(s, INPUT_KEYBOARD);
+    simulation_step(s);
+    simulation_step(s);
+    if (g->combo_count != 2) return SDL_SetError("Log sample did not land both combo inputs");
+
+    g->food[0] = (Food){.pos = g->player.pos, .kind = BERRY, .ripe = true};
+    g->eat_slot = 0;
+    g->eat_progress = .999f;
+    simulation_step(s);
+    g->boss.pos = (Vec2){3, 0};
+    g->obstacles[0] = (Obstacle){.pos = {0, 0}, .radius = .6f, .tree = true};
+    g->player.pos = (Vec2){-.88f, 0};
+    g->player.face = (Vec2){1, 0};
+    g->player.drive = (Vec2){9, 0};
+    g->player.dash = .2f;
+    simulation_step(s);
+    if (g->player.impact.kind != IMPACT_COUNTER) return SDL_SetError("Log sample did not produce a terrain opening");
+    uint64_t tick = s->log.tick;
+    set_paused(s, true, INPUT_KEYBOARD);
+    simulation_step(s);
+    if (s->log.tick != tick) return SDL_SetError("Paused match advanced the log clock");
+    set_paused(s, false, INPUT_XBOX);
+    for (; tick < GAME_HZ; ++tick) simulation_step(s);
+
+    restart_from(s, INPUT_XBOX);
+    smoke_layout(g);
+    g->weight = g->boss_weight = 100;
+    g->player = (Pig){.pos = {-.4f, 0}, .face = {1, 0}, .drive = {8, 0}, .energy = 8, .dash = .2f, .dash_spent = DASH_COST};
+    g->boss = (Pig){.pos = {.4f, 0}, .face = {-1, 0}, .drive = {-8, 0}, .energy = 4, .dash = .2f, .dash_spent = DASH_COST};
+    g->boss_mode = BOSS_DASH;
+    g->boss_timer = .2f;
+    simulation_step(s);
+    if (g->phase != GAME_LOST || g->end != END_EXHAUSTED || g->boss.energy != 0)
+        return SDL_SetError("Log sample did not produce a simultaneous clash on the last tick");
+
+    restart_from(s, INPUT_KEYBOARD);
+    s->ascend_requested = true;
+    simulation_step(s);
+    if (!g->ascended || g->phase != GAME_RUNNING) return SDL_SetError("Log sample did not evolve without winning");
+    log_match_end(s, "quit");
+    log_event(s, "session_end", NULL);
+    return 0;
+}
+
+static int log_smoke_test(bool use_gameplay_directory)
+{
+    char path[LOG_PATH_CAP];
+    Session s = {.seed = 71};
+    bool opened;
+    if (use_gameplay_directory) opened = log_session_start(&s, "log-test", path);
+    else {
+        char *base = SDL_GetBasePath();
+        if (!base) return -1;
+        opened = log_open(&s, base, "log-test", path);
+        SDL_free(base);
+    }
+    if (!opened) return SDL_SetError("Could not create the log sample");
+    int result = exercise_log_sample(&s);
+    log_close(&s, false);
+    if (result != 0) return result;
+
+    SDL_RWops *file = SDL_RWFromFile(path, "rb");
+    if (!file) return -1;
+    char data[16384];
+    Sint64 size = SDL_RWsize(file);
+    bool read = size > 0 && size < (Sint64)sizeof data && SDL_RWread(file, data, 1, (size_t)size) == (size_t)size;
+    SDL_RWclose(file);
+    if (!read) return SDL_SetError("Could not read the log sample");
+    data[size] = '\0';
+    static const char *checks[] = {
+        "\"event\":\"session_start\",\"match\":0,\"tick\":0,\"schema\":1,\"tick_hz\":120",
+        "\"event\":\"match_start\",\"match\":1,\"tick\":0,\"seed\":71",
+        "\"result\":\"unsafe_stamina\",\"energy_cost\":0.0000",
+        "\"result\":\"not_enough_stamina\",\"energy_cost\":0.0000",
+        "\"result\":\"accepted\",\"energy_cost\":18.0000,\"energy_after\":35.0000",
+        "\"action\":\"combo\",\"source\":\"xbox\",\"result\":\"no_opening\"",
+        "\"kind\":\"combo\",\"clash\":false,\"combo\":1,\"source\":\"xbox\"",
+        "\"kind\":\"combo\",\"clash\":false,\"combo\":2,\"source\":\"keyboard\"",
+        "\"food\":\"berry\",\"energy_gain\":9.0000,\"pending_gain\":10.0000",
+        "\"kind\":\"stagger\",\"slot\":0,\"obstacle\":\"tree\"",
+        "\"event\":\"state\",\"match\":1,\"tick\":120",
+        "\"outcome\":\"abandoned\",\"reason\":\"restart\"",
+        "\"event\":\"match_start\",\"match\":2,\"tick\":0,\"seed\":72",
+        "\"event\":\"hit\",\"match\":2,\"tick\":1,\"attacker\":\"rival\",\"target\":\"player\"",
+        "\"dash_cost\":18.0000,\"energy_requested\":54.0000,\"energy_loss\":8.0000,\"energy_after\":0.0000",
+        "\"event\":\"hit\",\"match\":2,\"tick\":1,\"attacker\":\"player\",\"target\":\"rival\"",
+        "\"dash_cost\":18.0000,\"energy_requested\":54.0000,\"energy_loss\":4.0000,\"energy_after\":0.0000",
+        "\"event\":\"match_end\",\"match\":2,\"tick\":1,\"outcome\":\"lost\",\"reason\":\"player_exhausted\"",
+        "\"event\":\"ascended\",\"match\":3,\"tick\":1,\"trigger\":\"shortcut\"",
+        "\"event\":\"session_end\""
+    };
+    const char *cursor = data;
+    for (unsigned i = 0; i < SDL_arraysize(checks); ++i) {
+        cursor = strstr(cursor, checks[i]);
+        if (!cursor) return SDL_SetError("Missing expected log fields: %s", checks[i]);
+        cursor += strlen(checks[i]);
+    }
+    char dir[LOG_PATH_CAP];
+    if (!log_directory(dir)) return SDL_SetError("Could not resolve the gameplay log directory");
+    printf("Log sample: %s\nGameplay log directory: %s\n", path, dir);
+    return 0;
 }
 
 static bool begin_frame(SDL_Renderer *r, SDL_Texture *frame)
@@ -462,15 +1190,36 @@ static bool begin_frame(SDL_Renderer *r, SDL_Texture *frame)
         SDL_RenderSetScale(r, (float)FRAME_WIDTH / VIEW_WIDTH, (float)FRAME_HEIGHT / VIEW_HEIGHT) == 0;
 }
 
+static SDL_Rect fit_frame(int w, int h)
+{
+    int fit_w = w, fit_h = h;
+    if ((int64_t)w * FRAME_HEIGHT > (int64_t)h * FRAME_WIDTH)
+        fit_w = SDL_max(1, (int)((int64_t)h * FRAME_WIDTH / FRAME_HEIGHT));
+    else fit_h = SDL_max(1, (int)((int64_t)w * FRAME_HEIGHT / FRAME_WIDTH));
+    return (SDL_Rect){(w - fit_w) / 2, (h - fit_h) / 2, fit_w, fit_h};
+}
+
+static bool fit_smoke_test(void)
+{
+    static const struct { int w, h; SDL_Rect expected; } cases[] = {
+        {640, 360, {0, 0, 640, 360}}, {800, 600, {0, 75, 800, 450}},
+        {2560, 1080, {320, 0, 1920, 1080}}, {768, 1024, {0, 296, 768, 432}},
+        {3840, 2160, {0, 0, 3840, 2160}}, {1001, 667, {0, 52, 1001, 563}}
+    };
+    for (unsigned i = 0; i < SDL_arraysize(cases); ++i) {
+        SDL_Rect fit = fit_frame(cases[i].w, cases[i].h);
+        if (!SDL_RectEquals(&fit, &cases[i].expected)) return false;
+    }
+    return true;
+}
+
 static void present_frame(SDL_Renderer *r, SDL_Texture *frame)
 {
     SDL_SetRenderTarget(r, NULL);
     SDL_RenderSetScale(r, 1, 1);
     int w, h;
     if (SDL_GetRendererOutputSize(r, &w, &h) != 0 || w < 1 || h < 1) return;
-    int fit_w = w, fit_h = w * FRAME_HEIGHT / FRAME_WIDTH;
-    if (fit_h > h) { fit_h = h; fit_w = h * FRAME_WIDTH / FRAME_HEIGHT; }
-    SDL_Rect fit = {(w - fit_w) / 2, (h - fit_h) / 2, fit_w, fit_h};
+    SDL_Rect fit = fit_frame(w, h);
     SDL_SetRenderDrawColor(r, 8, 17, 18, 255);
     SDL_RenderClear(r);
     SDL_RenderCopy(r, frame, NULL, &fit);
@@ -683,8 +1432,12 @@ static int audio_smoke_test(void)
 }
 
 static int draw_smoke_test(SDL_Renderer *r, SDL_Texture *target, SDL_Texture *ground, const char *capture,
-    SceneLanguage language, const char *capture_mode)
+    SceneLanguage language, const char *capture_mode, SceneInput input)
 {
+    if (!fit_smoke_test()) {
+        fprintf(stderr, "16:9 display fit smoke test failed.\n");
+        return 1;
+    }
     int width, height;
     if (SDL_QueryTexture(target, NULL, NULL, &width, &height) != 0 || width != 1920 || height != 1080 ||
         !begin_frame(r, target)) return 1;
@@ -732,7 +1485,7 @@ static int draw_smoke_test(SDL_Renderer *r, SDL_Texture *target, SDL_Texture *gr
     scene_draw(r, ground, &sample, &s.effects, &s.view, false, SCENE_EN);
     scene_draw(r, ground, &sample, &s.effects, &s.view, true, SCENE_ZH);
     sample.event_time = 1;
-    for (int i = EVENT_ATE; i <= EVENT_CLASH; ++i) {
+    for (int i = EVENT_ATE; i <= EVENT_UNSAFE; ++i) {
         sample.event = (GameEvent)i;
         ui_draw(r, &sample, &s.view, false, SCENE_ZH);
     }
@@ -762,6 +1515,8 @@ static int draw_smoke_test(SDL_Renderer *r, SDL_Texture *target, SDL_Texture *gr
     sample.player.impact = sample.boss.impact;
     sample.player.impact.tree = true;
     sample.boss.impact = (Impact){0};
+    Game low_open = counter.game;
+    low_open.player.energy = UNSAFE_ENERGY - 1;
     SceneView settled = victory.view;
     settled.victory_time = SCENE_VICTORY_TIME;
     for (unsigned i = 0; i < SDL_arraysize(languages); ++i) {
@@ -771,13 +1526,26 @@ static int draw_smoke_test(SDL_Renderer *r, SDL_Texture *target, SDL_Texture *gr
         }
         ui_draw(r, &victory.game, &settled, false, languages[i]);
         ui_draw(r, &sample, &counter.view, false, languages[i]);
+        const SceneView pad = {.time = menu.view.time, .input = SCENE_XBOX};
+        const SceneView pad_result = {.victory_time = SCENE_VICTORY_TIME, .input = SCENE_XBOX};
+        ui_draw(r, &menu.game, &pad, false, languages[i]);
+        ui_draw(r, &s.game, &pad, true, languages[i]);
+        ui_draw(r, &s.game, &s.view, true, languages[i]);
+        ui_draw(r, &counter.game, &pad, false, languages[i]);
+        ui_draw(r, &low_open, &pad, false, languages[i]);
+        ui_draw(r, &low_open, &counter.view, false, languages[i]);
+        ui_draw(r, &king.game, &pad, false, languages[i]);
+        ui_draw(r, &victory.game, &pad_result, false, languages[i]);
     }
+    bool result_screen = strcmp(capture_mode, "result") == 0;
     const Session *shot = !capture || strcmp(capture_mode, "impact") == 0 ? &impact :
         strcmp(capture_mode, "graze") == 0 ? &graze : strcmp(capture_mode, "danger") == 0 ? &danger :
         strcmp(capture_mode, "counter") == 0 ? &counter : strcmp(capture_mode, "menu") == 0 ? &menu :
         strcmp(capture_mode, "intro") == 0 ? &intro : strcmp(capture_mode, "king") == 0 ? &king :
-        strcmp(capture_mode, "combo") == 0 ? &combo : strcmp(capture_mode, "victory") == 0 ? &victory : &s;
-    scene_draw(r, ground, &shot->game, &shot->effects, &shot->view, false, language);
+        strcmp(capture_mode, "combo") == 0 ? &combo : result_screen || strcmp(capture_mode, "victory") == 0 ? &victory : &s;
+    SceneView shot_view = result_screen ? settled : shot->view;
+    shot_view.input = input;
+    scene_draw(r, ground, &shot->game, &shot->effects, &shot_view, strcmp(capture_mode, "pause") == 0, language);
     if (!ui_font_complete()) {
         fprintf(stderr, "The built-in UI font is missing glyphs.\n");
         return 1;
@@ -832,7 +1600,10 @@ static int render_benchmark(SDL_Renderer *r, SDL_Texture *frame, SDL_Texture *gr
 static int play(SDL_Renderer *renderer, SDL_Texture *frame, SDL_Texture *ground, bool vsync)
 {
     Session s = {.language = SCENE_ZH, .seed = (uint32_t)SDL_GetPerformanceCounter(), .audio = open_impact_audio()};
+    char log_path[LOG_PATH_CAP];
+    log_session_start(&s, "boar", log_path);
     reset_run(&s);
+    find_controller(&s);
     if (s.audio) SDL_PauseAudioDevice(s.audio, 0);
     int result = 0;
     Uint64 last = SDL_GetPerformanceCounter();
@@ -854,6 +1625,7 @@ static int play(SDL_Renderer *renderer, SDL_Texture *frame, SDL_Texture *ground,
                 accumulator -= GAME_STEP;
             }
         } else accumulator = 0.0;
+        if (s.log.dirty && SDL_GetTicks64() >= s.log.flush_at) log_flush(&s);
         if (!begin_frame(renderer, frame)) { result = 1; break; }
         scene_draw(renderer, ground, &s.game, &s.effects, &s.view, s.paused, s.language);
         present_frame(renderer, frame);
@@ -862,6 +1634,10 @@ static int play(SDL_Renderer *renderer, SDL_Texture *frame, SDL_Texture *ground,
             if (frame_time < 0.015) SDL_Delay((Uint32)((0.016 - frame_time) * 1000.0));
         }
     }
+    if (s.game.phase == GAME_RUNNING) log_match_end(&s, result ? "renderer_error" : "quit");
+    log_event(&s, "session_end", NULL);
+    log_close(&s, false);
+    close_controller(&s);
     if (s.audio) SDL_CloseAudioDevice(s.audio);
     return result;
 }
@@ -870,32 +1646,40 @@ int main(int argc, char **argv)
 {
     bool smoke = argc > 1 && strcmp(argv[1], "--smoke-test") == 0;
     bool input_smoke = argc > 1 && strcmp(argv[1], "--input-test") == 0;
+    bool log_smoke = argc > 1 && strcmp(argv[1], "--log-test") == 0;
     bool benchmark = argc > 1 && strcmp(argv[1], "--benchmark") == 0;
     bool headless = smoke || benchmark;
     SceneLanguage capture_language = argc > 3 && strcmp(argv[3], "en") == 0 ? SCENE_EN : SCENE_ZH;
     SDL_SetMainReady();
-    if (SDL_Init(SDL_INIT_VIDEO) != 0) {
-        fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
-        return 1;
+#ifdef SDL_HINT_WINDOWS_DPI_SCALING
+    SDL_SetHint(SDL_HINT_WINDOWS_DPI_SCALING, "1");
+#endif
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER) != 0) {
+        if (!(SDL_WasInit(SDL_INIT_VIDEO) & SDL_INIT_VIDEO)) {
+            fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
+            return 1;
+        }
     }
     SDL_StopTextInput();
-    if (input_smoke) {
-        bool ok = input_smoke_test();
-        if (!ok) fprintf(stderr, "SDL input smoke test failed.\n");
+    if (input_smoke || log_smoke) {
+        int result = input_smoke ? !input_smoke_test() : log_smoke_test(argc > 2 && strcmp(argv[2], "project") == 0);
+        if (result != 0) fprintf(stderr, "%s smoke test: %s\n", input_smoke ? "SDL input" : "Run log", SDL_GetError());
         SDL_Quit();
-        return !ok;
+        return result != 0;
     }
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
     SDL_Rect display;
     int window_width = FRAME_WIDTH, window_height = FRAME_HEIGHT;
-    if (!headless && SDL_GetDisplayUsableBounds(0, &display) == 0 &&
-        (display.w < FRAME_WIDTH + 16 || display.h < FRAME_HEIGHT + 48)) {
-        window_width = SDL_max(320, SDL_min(display.w - 32, (display.h - 70) * 16 / 9));
-        window_height = window_width * 9 / 16;
+    if (!headless && SDL_GetDisplayUsableBounds(0, &display) == 0) {
+        SDL_Rect usable = fit_frame(SDL_max(1, display.w - 32), SDL_max(1, display.h - 64));
+        window_width = SDL_min(FRAME_WIDTH, usable.w);
+        window_height = SDL_min(FRAME_HEIGHT, usable.h);
     }
     SDL_Window *window = SDL_CreateWindow("野猪冲撞 / BOAR RAM", SDL_WINDOWPOS_CENTERED,
         SDL_WINDOWPOS_CENTERED, window_width, window_height, headless ? SDL_WINDOW_HIDDEN :
         SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
+    if (window && !headless)
+        SDL_SetWindowMinimumSize(window, SDL_min(640, window_width), SDL_min(360, window_height));
     SDL_StopTextInput();
     SDL_Renderer *renderer = NULL;
     bool vsync = false;
@@ -917,7 +1701,9 @@ int main(int argc, char **argv)
         result = 1;
     } else if (smoke) {
         const char *capture_mode = argc > 4 ? argv[4] : "";
-        result = draw_smoke_test(renderer, frame, ground, argc > 2 ? argv[2] : NULL, capture_language, capture_mode);
+        SceneInput capture_input = argc > 5 && strcmp(argv[5], "xbox") == 0 ? SCENE_XBOX : SCENE_KEYBOARD_MOUSE;
+        result = draw_smoke_test(renderer, frame, ground, argc > 2 ? argv[2] : NULL,
+            capture_language, capture_mode, capture_input);
     } else if (benchmark) result = render_benchmark(renderer, frame, ground);
     else result = play(renderer, frame, ground, vsync);
     if (ground) SDL_DestroyTexture(ground);
@@ -927,3 +1713,16 @@ int main(int argc, char **argv)
     SDL_Quit();
     return result;
 }
+
+#if defined(_WIN32) && defined(SDL_MAIN_HANDLED)
+#include <windows.h>
+
+int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow)
+{
+    (void)hInstance;
+    (void)hPrevInstance;
+    (void)lpCmdLine;
+    (void)nCmdShow;
+    return main(__argc, __argv);
+}
+#endif
