@@ -12,7 +12,8 @@
 typedef enum { SCENE_ZH, SCENE_EN } SceneLanguage;
 
 #define SCENE_INTRO_TIME .32f
-typedef struct { float time, intro_remaining; } SceneView;
+#define SCENE_VICTORY_TIME 1.2f
+typedef struct { float time, intro_remaining, victory_time; } SceneView;
 
 SDL_FPoint scene_project(Vec2 ground, float height);
 SDL_Texture *scene_create_ground(SDL_Renderer *renderer);

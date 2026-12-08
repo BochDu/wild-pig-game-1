@@ -16,7 +16,7 @@ static float scatter(SceneEffects *fx)
     return (float)(n & 65535u) / 65535.0f;
 }
 
-static void throw_debris(SceneEffects *fx, Vec2 pos, Vec2 direction, float power, bool burst)
+static Debris *throw_debris(SceneEffects *fx, Vec2 pos, Vec2 direction, float power, bool burst)
 {
     Debris *d = &fx->debris[fx->next_debris++ % DEBRIS_CAP];
     float angle = scatter(fx)*TAU;
@@ -30,16 +30,81 @@ static void throw_debris(SceneEffects *fx, Vec2 pos, Vec2 direction, float power
     d->lifetime = d->remaining = (d->kind == DUST ? .34f : .53f)+scatter(fx)*.31f;
     d->lift = (d->kind == DUST ? .65f : 1.35f)+power*(.12f+.3f*scatter(fx));
     d->size = (1.8f+scatter(fx)*2.0f)*(d->kind==DUST?1.6f:1.0f)*(.6f+.14f*power);
+    return d;
+}
+
+static void throw_fragment(SceneEffects *fx, Vec2 pos, Vec2 dir, float power, DebrisKind kind)
+{
+    Debris *d = throw_debris(fx,pos,dir,power,true);
+    d->kind = kind;
+    d->lifetime = d->remaining = .47f+scatter(fx)*.34f;
+    d->height = kind == LEAF ? .38f+scatter(fx)*.82f : .13f;
+    d->lift = 1.1f+.42f*power*scatter(fx);
+    d->size = kind == GOLD ? 2.6f+3.5f*scatter(fx) : 3.2f+4.6f*scatter(fx);
+}
+
+static void add_ripple(SceneEffects *fx, const Impact *hit, float lifetime, float energy)
+{
+    fx->ripples[fx->next_ripple++ % RIPPLE_CAP] = (ImpactRipple){.pos=hit->pos,.direction=hit->direction,
+        .remaining=lifetime,.lifetime=lifetime,.energy=energy,.kind=hit->kind,.combo=hit->combo,.tree=hit->tree};
+}
+
+static unsigned broken_obstacles(const Game *g)
+{
+    unsigned mask = 0;
+    for (int i=0;i<OBSTACLE_COUNT;++i) if (g->obstacles[i].broken) mask |= 1u << i;
+    return mask;
 }
 
 void effects_reset(SceneEffects *fx, const Game *g)
 {
-    *fx = (SceneEffects){.rng = 0xb8134fe9u};
+    *fx = (SceneEffects){.rng = 0xb8134fe9u,.was_ascended = g->ascended,.broken_mask = broken_obstacles(g)};
     fx->pose[0].facing = g->player.face;
     fx->pose[1].facing = g->boss.face;
 }
 
-static void step_boar(SceneEffects *fx, const Pig *p, int i, float mass, float radius)
+static void obstacle_effects(SceneEffects *fx, const Game *g)
+{
+    unsigned mask = broken_obstacles(g), fresh = mask & ~fx->broken_mask;
+    fx->broken_mask = mask;
+    if (!fresh) return;
+    const Pig *p = &g->player;
+    float v = speed(p->drive);
+    Vec2 dir = v > .1f ? (Vec2){p->drive.x/v,p->drive.y/v} : p->face;
+    for (int i=0;i<OBSTACLE_COUNT;++i) if (fresh & (1u << i)) {
+        const Obstacle *o = &g->obstacles[i];
+        Impact hit = {.pos=o->pos,.direction=dir,.kind=IMPACT_BREAK,.tree=o->tree};
+        add_ripple(fx,&hit,.42f,4.0f);
+        for (int j=0;j<9;++j) throw_debris(fx,o->pos,dir,3.0f,true);
+        for (int j=0;j<13;++j) {
+            DebrisKind kind = !o->tree ? STONE : j%2 ? LEAF : WOOD;
+            throw_fragment(fx,o->pos,dir,2.7f+scatter(fx)*2.1f,kind);
+        }
+    }
+}
+
+static void king_effects(SceneEffects *fx, const Game *g)
+{
+    const Pig *p = &g->player;
+    if (g->ascended && !fx->was_ascended) {
+        fx->ascension_pos = p->pos;
+        fx->ascension_remaining = ASCENSION_EFFECT_TIME;
+        for (int i=0;i<21;++i) {
+            float a = (i+scatter(fx))*TAU/21;
+            throw_fragment(fx,p->pos,(Vec2){cosf(a),sinf(a)},3.3f,GOLD);
+        }
+    }
+    fx->was_ascended = g->ascended;
+    bool trailing = g->ascended && p->dash > 0 && speed(p->drive) > 3.0f;
+    fx->trail_sample = trailing ? fx->trail_sample+GAME_STEP : 0;
+    if (trailing && (!fx->trailing || fx->trail_sample >= 3*GAME_STEP)) {
+        fx->trail[fx->next_trail++ % KING_TRAIL_CAP] = (TrailPoint){p->pos,KING_TRAIL_TIME,!fx->trailing};
+        fx->trail_sample = 0;
+    }
+    fx->trailing = trailing;
+}
+
+static void step_boar(SceneEffects *fx, const Pig *p, int i, float mass)
 {
     BoarPose *pose = &fx->pose[i];
     float v = speed(p->drive), push = speed(p->shove);
@@ -55,13 +120,24 @@ static void step_boar(SceneEffects *fx, const Pig *p, int i, float mass, float r
     pose->impact = approach(pose->impact,0,5*GAME_STEP);
     Vec2 back = v > .1f ? (Vec2){-p->drive.x/v,-p->drive.y/v} : (Vec2){-p->face.x,-p->face.y};
     Vec2 feet = {p->pos.x+.25f*back.x,p->pos.y+.25f*back.y};
-    if (p->hit > fx->previous_hit[i]+.01f) {
-        pose->impact = 1;
-        float intensity = fmaxf(2,push*.46f);
-        Vec2 spray = push > .01f ? (Vec2){p->shove.x/push,p->shove.y/push} : back;
-        Vec2 contact = {p->pos.x-spray.x*radius,p->pos.y-spray.y*radius};
-        fx->ripples[fx->next_ripple++ % RIPPLE_CAP] = (ImpactRipple){contact,.30f,intensity};
-        for (int j=0;j<8+(int)(2*intensity);++j) throw_debris(fx,contact,spray,intensity,true);
+    const Impact *hit = &p->impact;
+    if (hit->time == IMPACT_NOTICE_TIME && hit->kind != IMPACT_NONE && hit->kind != IMPACT_BREAK) {
+        bool graze = hit->kind == IMPACT_GRAZE, counter = hit->kind == IMPACT_COUNTER, wall = hit->kind == IMPACT_WALL;
+        bool divine = hit->kind == IMPACT_DIVINE;
+        float tier = fminf((float)hit->combo,5);
+        bool finisher = divine && hit->combo && hit->combo%3 == 0;
+        pose->impact = graze ? .38f : wall ? .60f : hit->combo && !finisher ? .47f+.09f*tier : 1;
+        float intensity = graze ? 1.35f : wall ? 2.2f : counter ? 4.8f :
+            finisher ? 5.5f : hit->combo ? 1.7f+.45f*tier : divine ? 5.5f : fmaxf(3.1f, fminf(6.2f, push*.50f));
+        float lifetime = graze ? .21f : wall ? .26f : counter ? .42f :
+            hit->combo && !finisher ? .19f+.025f*tier : .34f;
+        add_ripple(fx,hit,lifetime,intensity);
+        /* Keep rapid taps visible without burying the two boars in dust. */
+        int count = graze ? 5 : hit->combo ? 4+(int)tier+3*finisher : 9+(int)(2*intensity);
+        for (int j=0;j<count;++j) {
+            if (divine && (j%2 == 0 || hit->combo)) throw_fragment(fx,hit->pos,hit->direction,intensity*.7f,GOLD);
+            else throw_debris(fx,hit->pos,hit->direction,intensity,!graze);
+        }
     }
     if (braking && !fx->last_braking[i]) {
         Vec2 front = {p->pos.x-.32f*back.x,p->pos.y-.32f*back.y};
@@ -75,7 +151,6 @@ static void step_boar(SceneEffects *fx, const Pig *p, int i, float mass, float r
         }
     }
     if (p->dash > 0 && fx->last_dash[i] <= 0) throw_debris(fx,feet,back,1.8f+mass,false);
-    fx->previous_hit[i] = p->hit;
     fx->last_dash[i] = p->dash;
     fx->last_speed[i] = v;
     fx->last_braking[i] = braking;
@@ -90,15 +165,25 @@ void effects_step(SceneEffects *fx, const Game *g)
         d->pos.x += d->velocity.x*GAME_STEP;
         d->pos.y += d->velocity.y*GAME_STEP;
         d->height += d->lift*GAME_STEP;
-        d->lift -= (d->kind==DUST ? 2.3f : 10.2f)*GAME_STEP;
+        d->lift -= (d->kind==DUST ? 2.3f : d->kind==LEAF || d->kind==GOLD ? 5.8f : 10.2f)*GAME_STEP;
         if (d->height < 0) {
             d->height = 0;
-            d->lift = d->kind == EARTH && d->lift < -1.0f ? -.25f*d->lift : 0;
+            bool bounces = d->kind == EARTH || d->kind == STONE;
+            d->lift = bounces && d->lift < -1.0f ? -.25f*d->lift : 0;
             d->velocity.x *= .80f; d->velocity.y *= .80f;
         }
     }
     for (unsigned i=0;i<RIPPLE_CAP;++i)
         fx->ripples[i].remaining = fmaxf(0,fx->ripples[i].remaining-GAME_STEP);
-    step_boar(fx,&g->player,0,g->weight/GOAL_WEIGHT,game_player_radius(g));
-    step_boar(fx,&g->boss,1,g->boss_weight/GOAL_WEIGHT,game_boss_radius(g));
+    for (unsigned i=0;i<KING_TRAIL_CAP;++i)
+        fx->trail[i].remaining = fmaxf(0,fx->trail[i].remaining-GAME_STEP);
+    fx->ascension_remaining = fmaxf(0,fx->ascension_remaining-GAME_STEP);
+    /* After the final simulation step only decay: a frozen Impact is not another hit. */
+    if (fx->terminal) return;
+    king_effects(fx,g);
+    obstacle_effects(fx,g);
+    step_boar(fx,&g->player,0,g->weight/GOAL_WEIGHT);
+    step_boar(fx,&g->boss,1,g->boss_weight/GOAL_WEIGHT);
+    fx->terminal = g->phase == GAME_WON || g->phase == GAME_LOST;
+    if (fx->terminal) fx->trailing = false;
 }

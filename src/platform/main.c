@@ -1,10 +1,11 @@
 #include <SDL.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "view/ui.h"
 
-typedef enum { KEY_NONE, KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_DASH } Control;
+typedef enum { KEY_NONE, KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_DASH, KEY_FOLLOW_UP } Control;
 typedef struct {
     Game game;
     SceneEffects effects;
@@ -12,8 +13,85 @@ typedef struct {
     Control held[SDL_NUM_SCANCODES];
     SceneLanguage language;
     uint32_t seed;
-    bool quit, paused, dash;
+    SDL_AudioDeviceID audio;
+    unsigned follow_ups;
+    bool quit, paused, dash, ascend_requested;
 } Session;
+
+enum { IMPACT_AUDIO_RATE = 24000, AUDIO_ASCEND = IMPACT_BREAK + 1, AUDIO_WIN, AUDIO_CLIP_SAMPLES = 18000 };
+
+static SDL_AudioDeviceID open_impact_audio(void)
+{
+    if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) return 0;
+    SDL_AudioSpec spec = {.freq = IMPACT_AUDIO_RATE, .format = AUDIO_F32SYS, .channels = 1, .samples = 512};
+    return SDL_OpenAudioDevice(NULL, 0, &spec, NULL, 0);
+}
+
+static void impact_sound(Session *s, bool evolved, bool won, unsigned broken)
+{
+    if (!s->audio) return;
+    static const struct { int priority; float duration, frequency, gain, grit; } sound[] = {
+        [IMPACT_GRAZE] = {2, .075f, 285, .17f, .68f}, [IMPACT_HIT] = {3, .185f, 110, .36f, .26f},
+        [IMPACT_WALL] = {1, .11f, 165, .24f, .44f}, [IMPACT_COUNTER] = {4, .245f, 150, .34f, .59f},
+        [IMPACT_COMBO] = {5, .095f, 215, .32f, .25f}, [IMPACT_DIVINE] = {7, .21f, 145, .49f, .19f},
+        [IMPACT_BREAK] = {6, .25f, 160, .44f, .69f}, [AUDIO_ASCEND] = {8, .54f, 196, .44f, .20f},
+        [AUDIO_WIN] = {9, .74f, 392, .49f, .07f}
+    };
+    const Impact *hit = &s->game.player.impact, *rival = &s->game.boss.impact;
+    int kind = hit->time == IMPACT_NOTICE_TIME ? hit->kind : IMPACT_NONE;
+    if (rival->time == IMPACT_NOTICE_TIME && sound[rival->kind].priority > sound[kind].priority) {
+        hit = rival;
+        kind = hit->kind;
+    }
+    bool wood = false;
+    for (int i = 0; i < OBSTACLE_COUNT; ++i)
+        if ((broken & (1u << i)) && s->game.obstacles[i].tree) wood = true;
+    if (won) kind = AUDIO_WIN;
+    else if (evolved) kind = AUDIO_ASCEND;
+    else if (broken && kind != IMPACT_DIVINE) kind = IMPACT_BREAK;
+    if (kind == IMPACT_NONE) return;
+    if (won || evolved || SDL_GetQueuedAudioSize(s->audio) > IMPACT_AUDIO_RATE * sizeof(float) / 15)
+        SDL_ClearQueuedAudio(s->audio);
+    const float tau = 6.2831853f;
+    bool combo = (kind == IMPACT_COMBO || kind == IMPACT_DIVINE) && hit->combo > 0;
+    bool finisher = combo && kind == IMPACT_DIVINE && hit->combo % 3 == 0;
+    float freq = sound[kind].frequency;
+    if (combo) freq *= 1 + .19f * SDL_min(hit->combo - 1, 5u);
+    else if (wood && kind == IMPACT_BREAK) freq *= .66f;
+    float pcm[AUDIO_CLIP_SAMPLES], filtered = 0;
+    uint32_t noise = s->game.rng;
+    int count = SDL_min(AUDIO_CLIP_SAMPLES, (int)((finisher ? .31f : sound[kind].duration) * IMPACT_AUDIO_RATE));
+    for (int i = 0; i < count; ++i) {
+        float t = (float)i / IMPACT_AUDIO_RATE, u = (float)i / count;
+        noise ^= noise << 13; noise ^= noise >> 17; noise ^= noise << 5;
+        float grain = 2.0f * (float)(noise & 65535u) / 65535.0f - 1;
+        filtered = .55f * filtered + .45f * grain;
+        float tone = sinf(tau * freq * t * (1 - .30f * u));
+        float envelope = (1 - u) * (1 - u) * fminf(1, i / 24.0f);
+        float texture = kind == IMPACT_GRAZE ? grain : filtered;
+        if (kind == IMPACT_COUNTER) tone = .68f * tone + .32f * sinf(tau * 413 * t);
+        else if (combo) {
+            tone = .61f * tone + .39f * sinf(tau * freq * 2.02f * t);
+            if (finisher) tone = .58f * tone + .42f * sinf(tau * 72 * t * (1 - .42f * u));
+        } else if (kind == IMPACT_BREAK) {
+            float rattle = fmaxf(0, cosf(tau * (wood ? 31 : 43) * t));
+            texture = .55f * filtered + .45f * grain * rattle;
+        } else if (kind == AUDIO_ASCEND) {
+            tone = .42f * sinf(tau * freq * t * (1 + .42f * u)) + .29f * sinf(tau * freq * 2 * t) +
+                .24f * sinf(tau * 82 * t * (1 - .35f * u));
+            envelope = fminf(1, t * 60) * (1 - u);
+        } else if (kind == AUDIO_WIN) {
+            static const float notes[] = {392, 523.25f, 659.25f, 783.99f};
+            int note = SDL_min(3, (int)(t / .12f));
+            float beat = t - .12f * note;
+            tone = .54f * sinf(tau * notes[note] * beat) + .23f * sinf(tau * 261.63f * t) +
+                .13f * sinf(tau * 523.25f * t) + .34f * sinf(tau * 72 * t) * fmaxf(0, 1 - 7 * t);
+            envelope = fminf(1, beat * 150) * fminf(1, (1 - u) * 3);
+        }
+        pcm[i] = sound[kind].gain * envelope * (tone * (1 - sound[kind].grit) + texture * sound[kind].grit);
+    }
+    SDL_QueueAudio(s->audio, pcm, (Uint32)(count * sizeof pcm[0]));
+}
 
 static Control movement_control(SDL_Scancode scan, SDL_Keycode key)
 {
@@ -39,8 +117,10 @@ static void reset_run(Session *s)
 {
     game_reset(&s->game, s->seed);
     effects_reset(&s->effects, &s->game);
-    s->paused = s->dash = false;
-    s->view.intro_remaining = 0;
+    if (s->audio) SDL_ClearQueuedAudio(s->audio);
+    s->paused = s->dash = s->ascend_requested = false;
+    s->follow_ups = 0;
+    s->view.intro_remaining = s->view.victory_time = 0;
 }
 
 static void begin_run(Session *s)
@@ -65,9 +145,10 @@ static void new_run(Session *s)
 
 static void view_step(Session *s, float elapsed)
 {
-    if (s->paused || (s->game.phase != GAME_READY && s->game.phase != GAME_RUNNING)) return;
+    if (s->paused || s->game.phase == GAME_LOST) return;
     s->view.time += elapsed;
     s->view.intro_remaining = SDL_max(0, s->view.intro_remaining - elapsed);
+    if (s->game.phase == GAME_WON) s->view.victory_time = fminf(SCENE_VICTORY_TIME, s->view.victory_time + elapsed);
 }
 
 static void handle_event(Session *s, const SDL_Event *event)
@@ -75,10 +156,12 @@ static void handle_event(Session *s, const SDL_Event *event)
     if (event->type == SDL_QUIT) s->quit = true;
     if (event->type == SDL_WINDOWEVENT && event->window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
         memset(s->held, 0, sizeof s->held);
-        s->dash = false;
+        s->dash = s->ascend_requested = false;
+        s->follow_ups = 0;
         if (s->game.phase == GAME_RUNNING) {
             s->paused = true;
             s->view.intro_remaining = 0;
+            if (s->audio) SDL_ClearQueuedAudio(s->audio);
         }
     }
     if (event->type == SDL_MOUSEBUTTONDOWN && event->button.button == SDL_BUTTON_LEFT &&
@@ -100,8 +183,12 @@ static void handle_event(Session *s, const SDL_Event *event)
     if (scan == SDL_SCANCODE_ESCAPE || key == SDLK_ESCAPE) {
         if (s->game.phase == GAME_RUNNING) {
             s->paused = !s->paused;
-            s->dash = false;
-            if (s->paused) s->view.intro_remaining = 0;
+            s->dash = s->ascend_requested = false;
+            s->follow_ups = 0;
+            if (s->paused) {
+                s->view.intro_remaining = 0;
+                if (s->audio) SDL_ClearQueuedAudio(s->audio);
+            }
         } else s->quit = true;
         return;
     }
@@ -109,10 +196,22 @@ static void handle_event(Session *s, const SDL_Event *event)
         new_run(s);
         return;
     }
-    if (scan == SDL_SCANCODE_RETURN || scan == SDL_SCANCODE_KP_ENTER || key == SDLK_RETURN || key == SDLK_KP_ENTER) {
+    if (scan == SDL_SCANCODE_F9 || key == SDLK_F9) {
         if (s->game.phase == GAME_READY) begin_run(s);
-        else if (s->game.phase != GAME_RUNNING) next_menu(s);
-        s->paused = false;
+        if (s->game.phase == GAME_RUNNING && !s->paused && !s->game.ascended) s->ascend_requested = true;
+        return;
+    }
+    if (scan == SDL_SCANCODE_RETURN || scan == SDL_SCANCODE_KP_ENTER || key == SDLK_RETURN || key == SDLK_KP_ENTER) {
+        if (valid_slot) {
+            if (s->held[slot] == KEY_FOLLOW_UP) return;
+            s->held[slot] = KEY_FOLLOW_UP;
+        }
+        if (s->game.phase == GAME_READY) begin_run(s);
+        else if (s->game.phase == GAME_LOST || (s->game.phase == GAME_WON && s->view.victory_time >= SCENE_VICTORY_TIME)) next_menu(s);
+        else if (s->game.phase == GAME_RUNNING) {
+            if (s->paused) s->paused = false;
+            else if (game_follow_up_unlocked(&s->game) && s->follow_ups < 8) ++s->follow_ups;
+        }
         return;
     }
     Control control = movement_control(scan, key);
@@ -129,27 +228,83 @@ static void poll_events(Session *s)
 
 static void simulation_step(Session *s)
 {
-    if (s->paused || s->game.phase != GAME_RUNNING) return;
-    bool controls[KEY_DASH + 1] = {0};
+    if (s->paused) return;
+    if (s->game.phase == GAME_WON) {
+        effects_step(&s->effects, &s->game);
+        return;
+    }
+    if (s->game.phase != GAME_RUNNING) return;
+    bool controls[KEY_FOLLOW_UP + 1] = {0};
     for (int i = 0; i < SDL_NUM_SCANCODES; ++i) controls[s->held[i]] = true;
     Vec2 move = {(float)(controls[KEY_RIGHT] - controls[KEY_LEFT]), (float)(controls[KEY_DOWN] - controls[KEY_UP])};
-    game_step(&s->game, (GameInput){.move = move, .dash = s->dash});
+    bool evolved = s->game.ascended;
+    unsigned broken = s->effects.broken_mask;
+    bool follow_up = s->follow_ups > 0;
+    if (follow_up) --s->follow_ups;
+    if (s->ascend_requested) s->game.weight = GOAL_WEIGHT;
+    game_step(&s->game, (GameInput){.move = move, .dash = s->dash, .follow_up = follow_up});
+    if (!game_follow_up_unlocked(&s->game)) s->follow_ups = 0;
     effects_step(&s->effects, &s->game);
-    s->dash = false;
+    evolved = !evolved && s->game.ascended;
+    bool won = s->game.phase == GAME_WON;
+    if (evolved || won) s->view.intro_remaining = 0;
+    impact_sound(s, evolved, won, s->effects.broken_mask & ~broken);
+    s->dash = s->ascend_requested = false;
 }
 
 static bool push_key(Uint32 type, SDL_Scancode scan, SDL_Keycode key)
 {
-    SDL_Event event = {0};
-    event.type = type;
-    event.key.state = type == SDL_KEYDOWN ? SDL_PRESSED : SDL_RELEASED;
-    event.key.keysym.scancode = scan;
-    event.key.keysym.sym = key;
+    SDL_Event event = {.key = {
+        .type = type, .state = type == SDL_KEYDOWN ? SDL_PRESSED : SDL_RELEASED,
+        .keysym = {.scancode = scan, .sym = key}
+    }};
     return SDL_PushEvent(&event) == 1;
+}
+
+static void smoke_layout(Game *g)
+{
+    static const Vec2 positions[] = {{-2.8f, -2.6f}, {2.8f, -2.6f}, {2.7f, 2.6f}, {-2.7f, 2.6f}};
+    for (int i = 0; i < OBSTACLE_COUNT; ++i) g->obstacles[i].pos = positions[i];
+}
+
+static void smoke_motion_lane(Game *g)
+{
+    smoke_layout(g);
+    g->player.pos = (Vec2){-1.8f, 0};
+    g->boss.stun = 10;
+}
+
+static bool king_shortcut_input_test(void)
+{
+    for (int in_run = 0; in_run < 2; ++in_run) {
+        Session s = {.seed = 1};
+        reset_run(&s);
+        if (in_run) {
+            begin_run(&s);
+            s.game.player.energy = MIN_ACTIVE_ENERGY;
+            s.game.player.stun = 1;
+        }
+        if (!push_key(SDL_KEYDOWN, SDL_SCANCODE_F9, SDLK_F9) ||
+            !push_key(SDL_KEYUP, SDL_SCANCODE_F9, SDLK_F9)) return false;
+        poll_events(&s);
+        simulation_step(&s);
+        if (s.game.phase != GAME_RUNNING || s.game.end != END_NONE || !s.game.ascended ||
+            s.game.weight != GOAL_WEIGHT || s.game.player.energy != FULL_ENERGY || s.game.player.stun != 0 ||
+            s.effects.ascension_remaining <= 0) return false;
+
+        if (!push_key(SDL_KEYDOWN, SDL_SCANCODE_R, SDLK_r) ||
+            !push_key(SDL_KEYUP, SDL_SCANCODE_R, SDLK_r)) return false;
+        poll_events(&s);
+        simulation_step(&s);
+        if (s.game.phase != GAME_RUNNING || s.game.ascended || s.game.weight != START_WEIGHT ||
+            s.effects.ascension_remaining != 0) return false;
+    }
+    return true;
 }
 
 static bool input_smoke_test(void)
 {
+    if (!king_shortcut_input_test()) return false;
     static const struct { SDL_Scancode scan; SDL_Keycode key; Vec2 expected; } cases[] = {
         {SDL_SCANCODE_W, SDLK_UNKNOWN, {0, -1}}, {SDL_SCANCODE_A, SDLK_UNKNOWN, {-1, 0}},
         {SDL_SCANCODE_S, SDLK_UNKNOWN, {0, 1}}, {SDL_SCANCODE_D, SDLK_UNKNOWN, {1, 0}},
@@ -158,6 +313,7 @@ static bool input_smoke_test(void)
     for (unsigned i = 0; i < SDL_arraysize(cases); ++i) {
         Session s = {.language = SCENE_ZH, .seed = 1};
         reset_run(&s);
+        smoke_motion_lane(&s.game);
         Vec2 start = s.game.player.pos;
         if (!push_key(SDL_KEYDOWN, cases[i].scan, cases[i].key)) return false;
         poll_events(&s);
@@ -203,31 +359,99 @@ static bool input_smoke_test(void)
     view_step(&s, 1);
     if (s.view.time != paused_time) return false;
 
-    for (int phase = GAME_WON; phase <= GAME_DRAW; ++phase) {
+    SDL_Event repeat = {0};
+    repeat.type = SDL_KEYDOWN;
+    repeat.key.repeat = 1;
+    repeat.key.keysym.scancode = SDL_SCANCODE_RETURN;
+    repeat.key.keysym.sym = SDLK_RETURN;
+    s.game.player.pos = (Vec2){0, 0};
+    s.game.player.drive = (Vec2){0};
+    s.game.player.dash = 0;
+    s.game.boss.pos = (Vec2){1.3f, 0};
+    s.game.boss.stun = 10;
+    s.game.boss.counter_window = TERRAIN_OPENING_TIME;
+    if (!push_key(SDL_KEYDOWN, SDL_SCANCODE_RETURN, SDLK_RETURN)) return false;
+    poll_events(&s);
+    if (s.paused || s.follow_ups != 0) return false;
+    simulation_step(&s);
+    if (s.game.combo_count != 0) return false;
+
+    s.game.boss.counter_window = 0;
+    float before_combo = s.game.boss.energy;
+    if (!push_key(SDL_KEYUP, SDL_SCANCODE_RETURN, SDLK_RETURN) ||
+        !push_key(SDL_KEYDOWN, SDL_SCANCODE_RETURN, SDLK_RETURN)) return false;
+    poll_events(&s);
+    if (s.follow_ups != 0) return false;
+    simulation_step(&s);
+    if (s.game.combo_count != 0 || s.game.boss.energy != before_combo) return false;
+    s.game.boss.counter_window = TERRAIN_OPENING_TIME;
+    if (SDL_PushEvent(&repeat) != 1) return false;
+    poll_events(&s);
+    simulation_step(&s);
+    if (s.game.combo_count != 0 || s.game.boss.energy != before_combo) return false;
+    if (!push_key(SDL_KEYUP, SDL_SCANCODE_RETURN, SDLK_RETURN) ||
+        !push_key(SDL_KEYDOWN, SDL_SCANCODE_RETURN, SDLK_RETURN)) return false;
+    poll_events(&s);
+    simulation_step(&s);
+    float energy = s.game.boss.energy;
+    if (s.game.combo_count != 1 || before_combo - energy < 11) return false;
+    for (int i = 0; i < 8; ++i) {
+        if (SDL_PushEvent(&repeat) != 1) return false;
+        poll_events(&s);
+        simulation_step(&s);
+    }
+    if (s.game.combo_count != 1 || s.game.boss.energy != energy) return false;
+    if (!push_key(SDL_KEYUP, SDL_SCANCODE_RETURN, SDLK_RETURN) ||
+        !push_key(SDL_KEYDOWN, SDL_SCANCODE_KP_ENTER, SDLK_KP_ENTER) ||
+        !push_key(SDL_KEYUP, SDL_SCANCODE_KP_ENTER, SDLK_KP_ENTER) ||
+        !push_key(SDL_KEYDOWN, SDL_SCANCODE_RETURN, SDLK_RETURN) ||
+        !push_key(SDL_KEYUP, SDL_SCANCODE_RETURN, SDLK_RETURN)) return false;
+    poll_events(&s);
+    simulation_step(&s);
+    if (s.game.combo_count != 2 || s.follow_ups != 1) return false;
+    simulation_step(&s);
+    if (s.game.combo_count != 3 || s.follow_ups != 0) return false;
+
+    s.game.boss.counter_window = GAME_STEP;
+    energy = s.game.boss.energy;
+    if (!push_key(SDL_KEYDOWN, SDL_SCANCODE_KP_ENTER, SDLK_KP_ENTER) ||
+        !push_key(SDL_KEYUP, SDL_SCANCODE_KP_ENTER, SDLK_KP_ENTER) ||
+        !push_key(SDL_KEYDOWN, SDL_SCANCODE_RETURN, SDLK_RETURN) ||
+        !push_key(SDL_KEYUP, SDL_SCANCODE_RETURN, SDLK_RETURN)) return false;
+    poll_events(&s);
+    if (s.follow_ups != 2) return false;
+    simulation_step(&s);
+    if (s.follow_ups != 0 || s.game.combo_window != 0 || s.game.boss.energy != energy) return false;
+
+    for (int phase = GAME_WON; phase <= GAME_LOST; ++phase) {
         s.game.phase = (GamePhase)phase;
-        s.game.duel = true;
-        s.game.end = END_EXHAUSTED;
+        s.game.ascended = phase == GAME_WON;
+        s.game.end = s.game.ascended ? END_RIVAL_EXHAUSTED : END_EXHAUSTED;
         s.game.time = 30;
         s.game.meals = 2;
         uint32_t seed = s.seed;
+        if (s.game.ascended) {
+            if (!push_key(SDL_KEYDOWN, SDL_SCANCODE_RETURN, SDLK_RETURN) ||
+                !push_key(SDL_KEYUP, SDL_SCANCODE_RETURN, SDLK_RETURN)) return false;
+            poll_events(&s);
+            if (s.game.phase != GAME_WON || s.seed != seed) return false;
+            view_step(&s, SCENE_VICTORY_TIME);
+        }
         if (!push_key(SDL_KEYDOWN, SDL_SCANCODE_RETURN, SDLK_RETURN)) return false;
         poll_events(&s);
         if (s.game.phase != GAME_READY || s.game.time != 0 || s.game.meals != 0 || s.seed != seed + 1 ||
-            s.paused || s.view.intro_remaining != 0 || s.language != SCENE_EN || s.game.duel || s.game.end != END_NONE) return false;
-        SDL_Event repeat = {0};
-        repeat.type = SDL_KEYDOWN;
-        repeat.key.repeat = 1;
-        repeat.key.keysym.scancode = SDL_SCANCODE_RETURN;
-        repeat.key.keysym.sym = SDLK_RETURN;
+            s.paused || s.view.intro_remaining != 0 || s.view.victory_time != 0 || s.language != SCENE_EN ||
+            s.game.ascended || s.game.end != END_NONE || s.follow_ups != 0) return false;
         if (SDL_PushEvent(&repeat) != 1) return false;
         poll_events(&s);
         if (s.game.phase != GAME_READY) return false;
         if (!push_key(SDL_KEYUP, SDL_SCANCODE_RETURN, SDLK_RETURN) ||
-            !push_key(SDL_KEYDOWN, SDL_SCANCODE_RETURN, SDLK_RETURN)) return false;
+            !push_key(SDL_KEYDOWN, SDL_SCANCODE_RETURN, SDLK_RETURN) ||
+            !push_key(SDL_KEYUP, SDL_SCANCODE_RETURN, SDLK_RETURN)) return false;
         poll_events(&s);
         if (s.game.phase != GAME_RUNNING || s.seed != seed + 1 || s.view.intro_remaining != SCENE_INTRO_TIME) return false;
         view_step(&s, SCENE_INTRO_TIME);
-        if (s.view.intro_remaining != 0 || s.game.time != 0) return false;
+        if (s.view.intro_remaining != 0 || s.game.time != 0 || s.follow_ups != 0) return false;
     }
     return true;
 }
@@ -257,6 +481,7 @@ static int motion_smoke_test(Session *impact)
 {
     Session motion = {.seed = 1};
     reset_run(&motion);
+    smoke_motion_lane(&motion.game);
     game_begin(&motion.game);
     motion.held[SDL_SCANCODE_D] = KEY_RIGHT;
     for (int i = 0; i < 32; ++i) simulation_step(&motion);
@@ -272,12 +497,15 @@ static int motion_smoke_test(Session *impact)
     for (int i = 0; i < 8; ++i) simulation_step(&motion);
     if (motion.game.player.dash <= 0 || motion.effects.pose[0].lean <= 0 || motion.effects.next_debris <= before_dash)
         return SDL_SetError("Charging did not produce a lean and debris");
+    if (motion.game.player.dash_spent != DASH_COST || motion.game.player.dash_notice <= 0)
+        return SDL_SetError("Active charge did not record its own stamina cost");
     new_run(&motion);
     if (motion.effects.next_debris != 0 || motion.effects.pose[0].lean != 0)
         return SDL_SetError("Restart left visual effects from the previous run");
 
     reset_run(impact);
     Game *g = &impact->game;
+    smoke_layout(g);
     g->player.pos = (Vec2){-1.8f, .55f};
     g->boss.pos = (Vec2){1.6f, .55f};
     g->boss.face = (Vec2){-1, 0};
@@ -286,8 +514,8 @@ static int motion_smoke_test(Session *impact)
     effects_reset(&impact->effects, g);
     game_begin(g);
     for (int i = 0; i < 120 && g->hits == 0; ++i) simulation_step(impact);
-    if (g->hits == 0 || impact->effects.next_ripple != 1 || impact->effects.pose[0].impact <= 0)
-        return SDL_SetError("The charge impact did not produce recoil and a ground ripple");
+    if (g->player.impact.kind != IMPACT_HIT || impact->effects.next_ripple != 1 || impact->effects.pose[0].impact <= 0)
+        return SDL_SetError("The heavy impact did not produce recoil and a ground ripple");
     float contact_life = impact->effects.ripples[0].remaining;
     impact->paused = true;
     simulation_step(impact);
@@ -297,6 +525,161 @@ static int motion_smoke_test(Session *impact)
     for (int i = 0; i < 9; ++i) simulation_step(impact);
     float life = impact->effects.ripples[0].remaining;
     return life > 0 && life < contact_life ? 0 : SDL_SetError("Impact ripple did not decay after resuming");
+}
+
+static int feedback_smoke_test(Session *graze, Session *counter, Session *danger)
+{
+    reset_run(graze);
+    Game *g = &graze->game;
+    smoke_layout(g);
+    float contact = game_player_radius(g) + game_boss_radius(g) + CHARGE_GRAZE * .5f;
+    g->player.pos = (Vec2){0, .5f};
+    g->player.energy = 55;
+    g->boss.pos = (Vec2){1.3f, .5f - contact};
+    g->boss.face = (Vec2){-1, 0};
+    g->boss.drive = (Vec2){-BOSS_CHARGE_SPEED, 0};
+    g->boss_mode = BOSS_DASH;
+    g->boss_timer = g->boss.dash = .3f;
+    effects_reset(&graze->effects, g);
+    game_begin(g);
+    for (int i = 0; i < 30 && g->hits == 0; ++i) simulation_step(graze);
+    float recoil = graze->effects.pose[0].impact;
+    if (g->player.impact.kind != IMPACT_GRAZE || graze->effects.next_ripple != 1 ||
+        graze->effects.ripples[0].kind != IMPACT_GRAZE || recoil <= 0 || recoil >= .5f)
+        return SDL_SetError("Expected a light graze (player %d, rival %d, ripples %u, recoil %.2f)",
+            g->player.impact.kind, g->boss.impact.kind, graze->effects.next_ripple, recoil);
+
+    reset_run(counter);
+    g = &counter->game;
+    smoke_layout(g);
+    Vec2 rock = {0, 0};
+    g->obstacles[2] = (Obstacle){.pos = rock, .radius = .60f};
+    g->player.pos = (Vec2){rock.x - 1.45f, rock.y};
+    g->boss.pos = (Vec2){rock.x - 3.55f, rock.y};
+    g->player.energy = 28;
+    g->boss_cooldown = 0;
+    effects_reset(&counter->effects, g);
+    game_begin(g);
+    simulation_step(counter);
+    for (int i = 0; i < 64 && g->boss_mode == BOSS_AIM && g->boss_timer > BOSS_AIM_LOCK; ++i)
+        simulation_step(counter);
+    if (g->boss_mode != BOSS_AIM || g->boss_timer > BOSS_AIM_LOCK || !game_charge_lethal(g))
+        return SDL_SetError("The locked charge did not register as dangerous");
+    *danger = *counter;
+    for (int i = 0; i < 85 && (g->boss_mode == BOSS_AIM || g->boss_mode == BOSS_DASH); ++i) {
+        counter->held[SDL_SCANCODE_W] = i < 39 ? KEY_UP : KEY_NONE;
+        simulation_step(counter);
+    }
+    if (g->boss.impact.kind != IMPACT_COUNTER || counter->effects.next_ripple != 1 ||
+        counter->effects.ripples[0].kind != IMPACT_COUNTER || g->boss.counter_window <= 0 || g->boss.stun <= 0)
+        return SDL_SetError("The rock counter did not produce its impact, stun and opening");
+    return 0;
+}
+
+static int king_smoke_test(Session *king, Session *combo, Session *victory)
+{
+    reset_run(king);
+    Game *g = &king->game;
+    smoke_layout(g);
+    g->obstacles[0] = (Obstacle){.pos = {-1.2f, 0}, .radius = .60f, .tree = true};
+    g->obstacles[2] = (Obstacle){.pos = {1.0f, 0}, .radius = .55f};
+    g->player.pos = (Vec2){-3, 0};
+    g->boss.pos = (Vec2){2.8f, 1.9f};
+    g->boss.stun = 60;
+    g->boss.energy = FULL_ENERGY;
+    g->weight = GOAL_WEIGHT;
+    begin_run(king);
+    king->dash = true;
+    for (int i = 0; i < 39; ++i) {
+        simulation_step(king);
+        view_step(king, GAME_STEP);
+    }
+    const SceneEffects *fx = &king->effects;
+    if (!g->ascended || fx->ascension_remaining <= 0 || fx->broken_mask != 5 || fx->next_trail < 2 ||
+        fx->next_ripple != 2 || fx->ripples[0].kind != IMPACT_BREAK || !fx->ripples[0].tree ||
+        fx->ripples[1].kind != IMPACT_BREAK || fx->ripples[1].tree)
+        return SDL_SetError("King dash did not animate evolution, the trail and both obstacle breaks");
+    bool wood = false, stone = false;
+    for (unsigned i = 0; i < DEBRIS_CAP; ++i) if (fx->debris[i].remaining > 0) {
+        wood |= fx->debris[i].kind == WOOD;
+        stone |= fx->debris[i].kind == STONE;
+    }
+    if (!wood || !stone) return SDL_SetError("Tree and rock did not produce distinct fragments");
+
+    *combo = *king;
+    g = &combo->game;
+    g->player.pos = (Vec2){-.8f, 2.1f};
+    g->boss.pos = (Vec2){.55f, 2.1f};
+    g->player.drive = (Vec2){0};
+    g->player.dash = 0;
+    for (unsigned i = 1; i <= 3; ++i) {
+        combo->follow_ups = 1;
+        simulation_step(combo);
+        fx = &combo->effects;
+        const ImpactRipple *hit = &fx->ripples[(fx->next_ripple - 1) % RIPPLE_CAP];
+        if (g->phase != GAME_RUNNING || hit->kind != IMPACT_DIVINE || hit->combo != i || g->combo_count != i)
+            return SDL_SetError("King combo did not produce a distinct ripple for tap %u", i);
+        for (int j = 0; j < 8; ++j) {
+            simulation_step(combo);
+            view_step(combo, GAME_STEP);
+        }
+    }
+    *victory = *combo;
+    g = &victory->game;
+    g->player.pos = (Vec2){-.9f, 2.1f};
+    g->boss.pos = (Vec2){.68f, 2.1f};
+    g->boss.shove = (Vec2){0};
+    victory->dash = true;
+    for (int i = 0; i < 35 && g->phase == GAME_RUNNING; ++i) simulation_step(victory);
+    if (g->phase != GAME_WON || g->end != END_RIVAL_EXHAUSTED || g->boss.energy != 0)
+        return SDL_SetError("The king's finishing charge did not win by exhausting the rival");
+    fx = &victory->effects;
+    unsigned ripples = fx->next_ripple;
+    float time = g->time;
+    for (int i = 0; i < 58; ++i) {
+        simulation_step(victory);
+        view_step(victory, GAME_STEP);
+    }
+    if (victory->view.victory_time <= 0 || fx->next_ripple != ripples || g->time != time ||
+        fx->ripples[(ripples - 1) % RIPPLE_CAP].remaining != 0)
+        return SDL_SetError("Victory did not advance the celebration independently of the frozen result");
+    return 0;
+}
+
+static int audio_smoke_test(void)
+{
+    const char *driver = SDL_getenv("SDL_AUDIODRIVER");
+    if (!driver || strcmp(driver, "dummy") != 0) return 0;
+    Session s = {.seed = 1, .audio = open_impact_audio()};
+    if (!s.audio) return -1;
+    reset_run(&s);
+    const Impact test[] = {
+        {.kind = IMPACT_GRAZE}, {.kind = IMPACT_COMBO, .combo = 1}, {.kind = IMPACT_HIT},
+        {.kind = IMPACT_DIVINE, .combo = 2}, {.kind = IMPACT_COUNTER}, {.kind = IMPACT_DIVINE, .combo = 3}
+    };
+    Uint32 previous = 0;
+    bool ok = true;
+    for (unsigned i = 0; i < SDL_arraysize(test); ++i) {
+        s.game.player.impact = test[i];
+        s.game.player.impact.time = IMPACT_NOTICE_TIME;
+        impact_sound(&s, false, false, 0);
+        Uint32 bytes = SDL_GetQueuedAudioSize(s.audio);
+        s.game.player.impact.time -= GAME_STEP;
+        impact_sound(&s, false, false, 0);
+        ok = ok && bytes > previous && SDL_GetQueuedAudioSize(s.audio) == bytes;
+        SDL_ClearQueuedAudio(s.audio);
+        previous = bytes;
+    }
+    impact_sound(&s, false, false, 1);
+    Uint32 smash = SDL_GetQueuedAudioSize(s.audio);
+    impact_sound(&s, false, false, 0);
+    ok = ok && smash > 0 && SDL_GetQueuedAudioSize(s.audio) == smash;
+    impact_sound(&s, true, false, 0);
+    Uint32 evolution = SDL_GetQueuedAudioSize(s.audio);
+    impact_sound(&s, false, true, 0);
+    Uint32 victory = SDL_GetQueuedAudioSize(s.audio);
+    SDL_CloseAudioDevice(s.audio);
+    return ok && smash < evolution && evolution < victory ? 0 : SDL_SetError("Missing or repeated impact and victory audio");
 }
 
 static int draw_smoke_test(SDL_Renderer *r, SDL_Texture *target, SDL_Texture *ground, const char *capture,
@@ -353,34 +736,47 @@ static int draw_smoke_test(SDL_Renderer *r, SDL_Texture *target, SDL_Texture *gr
         sample.event = (GameEvent)i;
         ui_draw(r, &sample, &s.view, false, SCENE_ZH);
     }
-    sample.duel = true;
-    sample.weight = GOAL_WEIGHT;
-    sample.boss_weight = BOSS_MAX_WEIGHT;
-    sample.pending = sample.boss_pending = 0;
-    sample.phase = GAME_RUNNING;
-    sample.event = EVENT_RIVAL_HIT;
-    const float band = (INNER_RADIUS + ARENA_RADIUS) * .5f;
-    sample.player.pos = (Vec2){-band, 0};
-    sample.boss.pos = (Vec2){band, 0};
-    ui_draw(r, &sample, &s.view, false, SCENE_ZH);
-    ui_draw(r, &sample, &s.view, false, SCENE_EN);
-    for (int phase = GAME_WON; phase <= GAME_DRAW; ++phase) {
-        sample.phase = (GamePhase)phase;
-        for (int end = END_EXHAUSTED; end <= END_RING_OUT; ++end) {
-            sample.end = (GameEnd)end;
-            sample.player.energy = end == END_EXHAUSTED && phase != GAME_WON ? 0 : 14;
-            sample.boss.energy = end == END_EXHAUSTED && phase != GAME_LOST ? 0 : 14;
-            ui_draw(r, &sample, &s.view, false, SCENE_ZH);
-            ui_draw(r, &sample, &s.view, false, SCENE_EN);
-        }
+    sample.phase = GAME_LOST;
+    for (int end = END_EXHAUSTED; end <= END_RING_OUT; ++end) {
+        sample.end = (GameEnd)end;
+        sample.player.energy = end == END_EXHAUSTED ? 0 : 14;
+        ui_draw(r, &sample, &s.view, false, SCENE_ZH);
+        ui_draw(r, &sample, &s.view, false, SCENE_EN);
     }
-    Session impact = {.seed = 1};
-    if (motion_smoke_test(&impact) != 0) {
+    Session impact = {.seed = 1}, graze = {.seed = 1}, counter = {.seed = 1}, danger;
+    Session king = {.seed = 1}, combo, victory;
+    if (motion_smoke_test(&impact) != 0 || feedback_smoke_test(&graze, &counter, &danger) != 0 ||
+        king_smoke_test(&king, &combo, &victory) != 0) {
         fprintf(stderr, "Scene motion feedback smoke test: %s\n", SDL_GetError());
         return 1;
     }
+    if (audio_smoke_test() != 0) {
+        fprintf(stderr, "Impact audio smoke test: %s\n", SDL_GetError());
+        return 1;
+    }
+    const Session *feedback[] = {&graze, &impact, &danger, &counter, &king, &combo, &victory};
+    const SceneLanguage languages[] = {SCENE_EN, SCENE_ZH};
+    sample = counter.game;
+    sample.player.counter_window = sample.boss.counter_window;
+    sample.boss.counter_window = 0;
+    sample.player.impact = sample.boss.impact;
+    sample.player.impact.tree = true;
+    sample.boss.impact = (Impact){0};
+    SceneView settled = victory.view;
+    settled.victory_time = SCENE_VICTORY_TIME;
+    for (unsigned i = 0; i < SDL_arraysize(languages); ++i) {
+        for (unsigned j = 0; j < SDL_arraysize(feedback); ++j) {
+            const Session *scene = feedback[j];
+            scene_draw(r, ground, &scene->game, &scene->effects, &scene->view, false, languages[i]);
+        }
+        ui_draw(r, &victory.game, &settled, false, languages[i]);
+        ui_draw(r, &sample, &counter.view, false, languages[i]);
+    }
     const Session *shot = !capture || strcmp(capture_mode, "impact") == 0 ? &impact :
-        strcmp(capture_mode, "menu") == 0 ? &menu : strcmp(capture_mode, "intro") == 0 ? &intro : &s;
+        strcmp(capture_mode, "graze") == 0 ? &graze : strcmp(capture_mode, "danger") == 0 ? &danger :
+        strcmp(capture_mode, "counter") == 0 ? &counter : strcmp(capture_mode, "menu") == 0 ? &menu :
+        strcmp(capture_mode, "intro") == 0 ? &intro : strcmp(capture_mode, "king") == 0 ? &king :
+        strcmp(capture_mode, "combo") == 0 ? &combo : strcmp(capture_mode, "victory") == 0 ? &victory : &s;
     scene_draw(r, ground, &shot->game, &shot->effects, &shot->view, false, language);
     if (!ui_font_complete()) {
         fprintf(stderr, "The built-in UI font is missing glyphs.\n");
@@ -435,8 +831,10 @@ static int render_benchmark(SDL_Renderer *r, SDL_Texture *frame, SDL_Texture *gr
 
 static int play(SDL_Renderer *renderer, SDL_Texture *frame, SDL_Texture *ground, bool vsync)
 {
-    Session s = {.language = SCENE_ZH, .seed = (uint32_t)SDL_GetPerformanceCounter()};
+    Session s = {.language = SCENE_ZH, .seed = (uint32_t)SDL_GetPerformanceCounter(), .audio = open_impact_audio()};
     reset_run(&s);
+    if (s.audio) SDL_PauseAudioDevice(s.audio, 0);
+    int result = 0;
     Uint64 last = SDL_GetPerformanceCounter();
     const double frequency = (double)SDL_GetPerformanceFrequency();
     double accumulator = 0.0;
@@ -448,14 +846,15 @@ static int play(SDL_Renderer *renderer, SDL_Texture *frame, SDL_Texture *ground,
         if (s.quit) break;
         double dt = elapsed < 0.10 ? elapsed : 0.10;
         view_step(&s, (float)dt);
-        if (s.game.phase == GAME_RUNNING && !s.paused) {
+        if ((s.game.phase == GAME_RUNNING ||
+            (s.game.phase == GAME_WON && s.view.victory_time < SCENE_VICTORY_TIME)) && !s.paused) {
             accumulator += dt;
             while (accumulator >= GAME_STEP) {
                 simulation_step(&s);
                 accumulator -= GAME_STEP;
             }
         } else accumulator = 0.0;
-        if (!begin_frame(renderer, frame)) return 1;
+        if (!begin_frame(renderer, frame)) { result = 1; break; }
         scene_draw(renderer, ground, &s.game, &s.effects, &s.view, s.paused, s.language);
         present_frame(renderer, frame);
         if (!vsync) {
@@ -463,7 +862,8 @@ static int play(SDL_Renderer *renderer, SDL_Texture *frame, SDL_Texture *ground,
             if (frame_time < 0.015) SDL_Delay((Uint32)((0.016 - frame_time) * 1000.0));
         }
     }
-    return 0;
+    if (s.audio) SDL_CloseAudioDevice(s.audio);
+    return result;
 }
 
 int main(int argc, char **argv)
