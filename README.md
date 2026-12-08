@@ -105,3 +105,9 @@ CTest 包含独立玩法回归，以及 `--input-test`、`--smoke-test` 和 `--l
 中文界面使用内置的 Noto Sans SC 位图子集，不需要玩家安装字体。修改中文文案后，在已安装 Noto Sans SC 的 Windows 上运行 `python resources/generate_cjk.py` 更新字形。字体许可见 `resources/OFL-Noto-Sans-SC.txt`。
 
 原项目贡献者：BochDu、Zidong Fang。
+
+## 授权与许可
+
+本项目采用 [PolyForm Noncommercial License 1.0.0](LICENSE)：非商业用途可免费使用、修改和分发；商业用途须事先取得著作权人书面授权，联系：[邮箱]。
+
+第三方组件按各自许可使用，不适用上述条款：`3rd/SDL`（zlib License）、`resources` 中的 Noto Sans SC 字体（SIL Open Font License 1.1）。
