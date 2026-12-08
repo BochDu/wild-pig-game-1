@@ -46,7 +46,8 @@ static void throw_fragment(SceneEffects *fx, Vec2 pos, Vec2 dir, float power, De
 static void add_ripple(SceneEffects *fx, const Impact *hit, float lifetime, float energy)
 {
     fx->ripples[fx->next_ripple++ % RIPPLE_CAP] = (ImpactRipple){.pos=hit->pos,.direction=hit->direction,
-        .remaining=lifetime,.lifetime=lifetime,.energy=energy,.kind=hit->kind,.combo=hit->combo,.tree=hit->tree};
+        .remaining=lifetime,.lifetime=lifetime,.energy=energy,.kind=hit->kind,.combo=hit->combo,
+        .opening_hit=hit->opening_hit,.tree=hit->tree};
 }
 
 static unsigned broken_obstacles(const Game *g)
@@ -124,18 +125,27 @@ static void step_boar(SceneEffects *fx, const Pig *p, int i, float mass)
     if (hit->time == IMPACT_NOTICE_TIME && hit->kind != IMPACT_NONE && hit->kind != IMPACT_BREAK) {
         bool graze = hit->kind == IMPACT_GRAZE, counter = hit->kind == IMPACT_COUNTER, wall = hit->kind == IMPACT_WALL;
         bool divine = hit->kind == IMPACT_DIVINE;
-        float tier = fminf((float)hit->combo,5);
+        unsigned opening = hit->opening_hit;
+        float tier = opening ? 1+(opening-1)*.4f : fminf((float)hit->combo,5);
         bool finisher = divine && hit->combo && hit->combo%3 == 0;
         pose->impact = graze ? .38f : wall ? .60f : hit->combo && !finisher ? .47f+.09f*tier : 1;
         float intensity = graze ? 1.35f : wall ? 2.2f : counter ? 4.8f :
             finisher ? 5.5f : hit->combo ? 1.7f+.45f*tier : divine ? 5.5f : fmaxf(3.1f, fminf(6.2f, push*.50f));
         float lifetime = graze ? .21f : wall ? .26f : counter ? .42f :
             hit->combo && !finisher ? .19f+.025f*tier : .34f;
+        if (opening) {
+            /* The fifth is a short accent; only the real tenth leaves a long echo. */
+            bool peak = opening == OPENING_HIT_LIMIT;
+            lifetime = peak ? .82f : opening == 5 ? .36f : .20f;
+            intensity = peak ? 4.5f : 1.4f+.23f*opening;
+            pose->impact = peak ? 1 : .46f+.043f*opening;
+        }
         add_ripple(fx,hit,lifetime,intensity);
         /* Keep rapid taps visible without burying the two boars in dust. */
-        int count = graze ? 5 : hit->combo ? 4+(int)tier+3*finisher : 9+(int)(2*intensity);
+        int count = opening ? (opening == OPENING_HIT_LIMIT ? 8 : 3) :
+            graze ? 5 : hit->combo ? 4+(int)tier+3*finisher : 9+(int)(2*intensity);
         for (int j=0;j<count;++j) {
-            if (divine && (j%2 == 0 || hit->combo)) throw_fragment(fx,hit->pos,hit->direction,intensity*.7f,GOLD);
+            if (opening == OPENING_HIT_LIMIT || (divine && (j%2 == 0 || hit->combo))) throw_fragment(fx,hit->pos,hit->direction,intensity*.7f,GOLD);
             else throw_debris(fx,hit->pos,hit->direction,intensity,!graze);
         }
     }

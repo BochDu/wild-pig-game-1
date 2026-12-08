@@ -156,10 +156,11 @@ void boar_draw(SDL_Renderer *r, const Game *g, bool boss, BoarPose pose)
     /* Both boars have brown coats: chestnut for the player, darker umber for the rival. */
     const Material fur = {boss?RGB(143,101,70):RGB(182,132,88),.78f,.09f};
     const Material mane = {boss?RGB(89,60,41):RGB(120,81,50),.85f,.07f};
-    const Material cheek = {boss?RGB(166,115,77):RGB(198,146,101),.40f,.12f};
+    const bool raging = boss && g->phase==GAME_RUNNING && g->boss_rage_left>0;
+    const Material cheek = {raging?RGB(245,74,47):boss?RGB(166,115,77):RGB(198,146,101),.40f,.12f};
     const Material jaw = {boss?RGB(119,81,54):RGB(155,108,72),.24f,.07f};
-    const Material nose = {boss?RGB(158,111,88):RGB(185,135,110),0,.32f};
-    const Material ear = {boss?RGB(144,89,72):RGB(174,114,94),0,.10f};
+    const Material nose = {raging?RGB(253,105,70):boss?RGB(158,111,88):RGB(185,135,110),0,.32f};
+    const Material ear = {raging?RGB(252,101,64):boss?RGB(144,89,72):RGB(174,114,94),0,.10f};
     const Material hoof = {RGB(63,42,31),0,.22f}, pupil = {RGB(28,20,17),0,.5f};
     const Material eyelid = {RGB(91,58,39),0,.1f}, ivory = {RGB(253,230,187),0,.29f};
     const V3 front = {1,0,0}, high = {0,0,1};
@@ -174,6 +175,12 @@ void boar_draw(SDL_Renderer *r, const Game *g, bool boss, BoarPose pose)
         float phase = pose.stride + (fore==side ? 0 : PI);
         float step = cosf(phase)*(.11f+.15f*gait)*gait + (fore > 0 ? .17f : -.06f)*pose.brake;
         float lift = fmaxf(0,sinf(phase))*.16f*gait;
+        if (boss && g->phase==GAME_RUNNING && g->boss_mode==BOSS_CHALLENGE &&
+            fore>0 && side==(pose.facing.x>=0 ? 1 : -1)) {
+            /* Reach forward with the lifted hoof, then rake it back through the soil. */
+            step=-.28f*cosf(pose.stride);
+            lift=.26f*positive(sinf(pose.stride));
+        }
         V3 hip = {.37f*fore,.25f*side,body_z-.13f};
         V3 knee = {hip.x+step*.58f-.055f,.29f*side,.23f+lift*.5f};
         V3 foot = {hip.x+step,.29f*side,.06f+lift};

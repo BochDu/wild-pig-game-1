@@ -20,7 +20,7 @@ typedef struct {
     Vec2 pos, direction;
     float remaining, lifetime, energy;
     ImpactKind kind;
-    unsigned combo;
+    unsigned combo, opening_hit;
     bool tree;
 } ImpactRipple;
 typedef struct { Vec2 pos; float remaining; bool starts; } TrailPoint;

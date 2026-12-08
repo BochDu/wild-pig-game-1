@@ -385,6 +385,13 @@ static void food_draw(GeometryBatch *batch,const Game *g,int index,float time)
     oval(batch,p.x,p.y,29,17,0,RGBA(253,218,120,155),RGBA(255,219,113,0));
     oval(batch,p.x+3,p.y+5,15,6,0,RGBA(54,40,34,156),RGBA(54,40,34,0));
     float y=p.y-8-sinf(time*3+index*1.7f)*1.9f;
+    if (index>=FOOD_COUNT) {
+        int slot=index-FOOD_COUNT;
+        float t=sat((g->time-g->fruit_dropped_at[slot])/.28f);
+        Point branch=scene_project(g->obstacles[slot].pos,0);
+        p.x+=(branch.x-p.x)*(1-t);
+        y+=(branch.y-90*.65f-y)*(1-t*t);
+    }
     if (food->kind==BERRY) {
         for (int i=0;i<4;++i) {
             float x=p.x+(i%2==0?-5:4),yy=y-6+i*3.2f;
@@ -412,6 +419,35 @@ static void stroke(SDL_Renderer *r,Point a,Point b,float width,SDL_Color c)
     shape(r,(Point[]){{a.x+nx,a.y+ny},{b.x+nx,b.y+ny},{b.x-nx,b.y-ny},{a.x-nx,a.y-ny}},4,c);
 }
 
+/* Low rosettes are passable cover, not solid trees. The entire patch is drawn
+   in the ground pass, before charge lanes, melee arcs, food and either boar. */
+static void bush_draw(GeometryBatch *batch,const Game *g,int index,float time)
+{
+    Vec2 pos=g->bushes[index];
+    bool inside=g->phase==GAME_RUNNING && g->bush_index==index;
+    bool exposed=inside && game_bush_exposed(g),hidden=inside && game_player_hidden(g);
+    bool spent=g->bush_cooldown>0;
+    SDL_Color tip=spent?RGB(146,148,106):RGB(177,222,156);
+    SDL_Color base=spent?RGB(75,92,72):RGB(50,100,77);
+    Point center=scene_project(pos,0);
+    oval(batch,center.x,center.y+2,BUSH_RADIUS*(48+1.45f*pos.y),BUSH_RADIUS*40,0,
+        RGBA(37,72,52,205),RGBA(37,72,52,8));
+    for (int i=0;i<8;++i) {
+        float a=i*TAU/8+.25f*index, radius=i%2?.28f:.40f;
+        Point stem=scene_project((Vec2){pos.x+radius*cosf(a),pos.y+radius*sinf(a)},.03f);
+        float sway=sinf(time*(hidden?4:1.8f)+i)*.066f;
+        for (int j=-1;j<=1;++j) {
+            float angle=-TAU*.25f+j*.76f+.28f*cosf(a)+sway;
+            float size=j?6.5f:8;
+            Point p={stem.x+size*cosf(angle),stem.y+size*sinf(angle)};
+            leaf(batch,p,size,angle,tip,base);
+        }
+    }
+    SDL_Color rim=exposed?RGBA(255,151,106,220):hidden?RGBA(174,247,187,238):
+        spent?RGBA(157,151,116,128):RGBA(162,209,142,180);
+    ground_ring(batch,pos,BUSH_RADIUS,.045f,rim,true,.14f);
+}
+
 static void terrain_marker(GeometryBatch *batch,const Pig *pig,float radius,float time)
 {
     if (pig->counter_window<=0) return;
@@ -421,10 +457,12 @@ static void terrain_marker(GeometryBatch *batch,const Pig *pig,float radius,floa
 
 static void combo_marker(GeometryBatch *batch,const Game *g,float time)
 {
-    if (!g->combo_count || g->combo_notice<=0) return;
+    /* Opening taps have their own measured contact effects. The orbit tracks
+       only the king's independent, rhythm-based combo. */
+    if (!g->ascended || !g->combo_count || g->combo_notice<=0) return;
     unsigned count=SDL_min(g->combo_count,5u);
     float fade=sat(g->combo_notice/(.48f*COMBO_NOTICE_TIME)),radius=game_boss_radius(g)+.51f;
-    SDL_Color tint=g->ascended?RGBA(255,211,109,(Uint8)(218*fade)):RGBA(232,167,255,(Uint8)(218*fade));
+    SDL_Color tint=RGBA(255,211,109,(Uint8)(218*fade));
     for (unsigned i=0;i<count;++i) {
         float a=time*2.5f+TAU*i/count;
         Point p=scene_project((Vec2){g->boss.pos.x+radius*cosf(a),g->boss.pos.y+radius*sinf(a)},.06f);
@@ -485,12 +523,45 @@ static void king_halo(GeometryBatch *batch,const Game *g,const SceneEffects *fx,
     }
 }
 
+static float melee_progress(const Game *g)
+{
+    return sat(1-g->boss_timer/(g->boss_melee_swing==2?BOSS_MELEE_REPEAT_TIME:BOSS_MELEE_WINDUP_TIME));
+}
+
+/* The curved rim marks reach for the player's centre, not the rival's tusk tip.
+ * The sector is locked to the same heading and half angle as the contact test. */
+static void melee_fan(SDL_Renderer *r,const Game *g)
+{
+    float reach=game_boss_melee_reach(g),heading=atan2f(g->boss.face.y,g->boss.face.x);
+    float t=melee_progress(g);
+    bool second=g->boss_melee_swing==2;
+    Point root=scene_project(g->boss.pos,0),prev=root;
+    SDL_Color fill=second?RGBA(246,125,58,130):RGBA(246,166,56,100);
+    SDL_Color rim=RGB(255,223,142);
+    for (int i=0;i<=12;++i) {
+        float a=heading+BOSS_MELEE_HALF_ANGLE*(i/6.0f-1);
+        Point tip=scene_project((Vec2){g->boss.pos.x+reach*cosf(a),g->boss.pos.y+reach*sinf(a)},0);
+        if (i>0) {
+            shape(r,(Point[]){root,prev,tip},3,fill);
+            stroke(r,prev,tip,2+2*t,rim);
+            if (second) {
+                Point p={root.x+.89f*(prev.x-root.x),root.y+.89f*(prev.y-root.y)};
+                Point q={root.x+.89f*(tip.x-root.x),root.y+.89f*(tip.y-root.y)};
+                stroke(r,p,q,1.5f,rim);
+            }
+        }
+        if (i==0 || i==12) stroke(r,root,tip,2,rim);
+        prev=tip;
+    }
+}
+
 static void telegraph(SDL_Renderer *r,const Game *g)
 {
+    if (g->boss_mode==BOSS_MELEE_WINDUP) { melee_fan(r,g); return; }
     float reach=game_charge_reach(g);
     if (reach<=0) return;
     Vec2 v=g->boss.face,p=g->boss.pos;
-    bool locked=g->boss_mode==BOSS_DASH || g->boss_timer<=BOSS_AIM_LOCK;
+    bool locked=g->boss_mode==BOSS_DASH || g->boss_timer<=game_aim_lock(g);
     bool lethal=game_charge_lethal(g);
     float radius=game_boss_radius(g)+CHARGE_GRAZE;
     Vec2 e={p.x+v.x*reach,p.y+v.y*reach},n={-v.y*radius,v.x*radius};
@@ -507,6 +578,59 @@ static void telegraph(SDL_Renderer *r,const Game *g)
         Point tip=scene_project((Vec2){q.x+v.x*.30f,q.y+v.y*.30f},0);
         stroke(r,scene_project((Vec2){q.x+n.x*.57f,q.y+n.y*.57f},0),tip,2.0f,RGBA(255,218,165,181));
         stroke(r,scene_project((Vec2){q.x-n.x*.57f,q.y-n.y*.57f},0),tip,2.0f,RGBA(255,218,165,181));
+        if (g->boss_returning) {
+            /* A smaller nested chevron denotes the second charge, without
+             * changing the warning colour, its edges, or the locked direction. */
+            Point inner=scene_project((Vec2){q.x+v.x*.12f,q.y+v.y*.12f},0);
+            for (int side=-1;side<=1;side+=2)
+                stroke(r,scene_project((Vec2){q.x-v.x*.05f+side*n.x*.29f,
+                    q.y-v.y*.05f+side*n.y*.29f},0),inner,1.8f,RGBA(255,225,178,191));
+        }
+    }
+}
+
+/* All scrape marks stay within a hoof-length of the boar; only the charge
+ * telegraph should read as a threat extending along the ground. */
+static Point hoof_ground(Vec2 origin,Vec2 face,float forward,float across,float h)
+{
+    return scene_project((Vec2){origin.x+face.x*forward-face.y*across,
+        origin.y+face.y*forward+face.x*across},h);
+}
+
+static void rival_footwork(GeometryBatch *batch,const Game *g,BoarPose *pose)
+{
+    bool paw=g->boss_mode==BOSS_CHALLENGE;
+    if (!paw && g->boss_mode!=BOSS_PIVOT) return;
+    float t=sat(1-g->boss_timer/(paw?BOSS_CHALLENGE_TIME:BOSS_PIVOT_TIME));
+    float cycle=paw?fmodf(2*t,1.0f):t;
+    Vec2 face=pose->facing,pos=g->boss.pos;
+    float r=game_boss_radius(g),near_side=face.x>=0?1:-1;
+    if (paw) {
+        pose->stride=cycle*TAU;
+        pose->effort=0; /* Only the near forehoof paws; the others bear the weight. */
+        pose->brake=0;
+        pose->lean=.52f+.52f*(1-cosf(pose->stride));
+    } else {
+        pose->brake=fmaxf(pose->brake,1-.55f*t);
+        pose->lean=.30f+.70f*t;
+    }
+    /* The hoof drags on the second half of each paw stroke. The pivot
+     * instead kicks up two continuous skid marks as the hocks settle. */
+    float slide=paw?sat(2*cycle-1):t;
+    if (slide<=0) return;
+    for (int i=0;i<(paw?1:2);++i) {
+        float side=(i?-near_side:near_side),across=side*(paw?.57f:.64f)*r;
+        float start=(paw?.82f:-.28f)*r,length=(paw?1.10f:1.55f)*r*slide;
+        Point a=hoof_ground(pos,face,start,across,0);
+        Point b=hoof_ground(pos,face,start-length,across+side*.22f*r*slide,0);
+        float angle=atan2f(b.y-a.y,b.x-a.x),extent=hypotf(b.x-a.x,b.y-a.y)*.50f;
+        oval(batch,(a.x+b.x)*.50f,(a.y+b.y)*.50f,extent,2.8f,angle,RGBA(70,47,34,204),RGBA(84,57,38,0));
+        for (unsigned j=0;j<4;++j) {
+            float f=(j+1)*.25f,off=side*(.18f+.42f*f)*r*slide;
+            Point p=hoof_ground(pos,face,start-length*(.68f+.54f*f),across+off,.16f*slide*(1-f));
+            float size=(4+6*f)*sinf(slide*TAU*.5f);
+            oval(batch,p.x,p.y,size,size*.62f,angle,RGBA(226,189,137,145),RGBA(204,165,115,0));
+        }
     }
 }
 
@@ -521,6 +645,7 @@ static void pig_draw(GeometryBatch *batch,const Game *g,bool boss,SceneLanguage 
     float heading=atan2f(pose.facing.y*.7f,pose.facing.x);
     oval(batch,p.x+rx*.34f,p.y+ry*.24f,rx*1.72f,ry*.93f,.15f,RGBA(29,27,25,121),RGBA(29,27,25,0));
     oval(batch,p.x,p.y,rx*1.45f,ry*.70f,heading,RGBA(29,25,23,173),RGBA(29,25,23,0));
+    if (boss && g->phase==GAME_RUNNING) rival_footwork(batch,g,&pose);
     /* Preserve the role shapes while matching the HUD's outer-ring warning. */
     bool outer=!king && g->phase==GAME_RUNNING && game_in_outer_ring(pig->pos);
     bool critical=!boss && !king && g->phase==GAME_RUNNING && pig->energy<DASH_COST;
@@ -537,7 +662,24 @@ static void pig_draw(GeometryBatch *batch,const Game *g,bool boss,SceneLanguage 
     }
     if ((boss && g->boss_mode==BOSS_AIM) || (boss && g->boss_mode==BOSS_EAT) || (!boss && g->eat_slot>=0))
         pose.lean=fmaxf(pose.lean,boss && g->boss_mode==BOSS_AIM?.52f:.83f);
+    if (boss && g->boss_mode==BOSS_MELEE_WINDUP) {
+        /* Plant the forefeet, lower the tusks, then snap the head up. */
+        float t=melee_progress(g);
+        pose.facing=g->boss.face;
+        pose.brake=1;
+        pose.effort=0;
+        pose.lean=t<.78f ? .6f+1.6f*t : 1.85f-8*(t-.78f);
+    }
     boar_draw(r,g,boss,pose);
+    if (boss && g->phase==GAME_RUNNING && g->boss_rage_left>0) {
+        /* Steam rises over the shoulders, not along the ground charge lane. */
+        Point shoulder=hoof_ground(pig->pos,pose.facing,-.25f*radius,0,1.85f*radius);
+        for (int i=0;i<3;++i) {
+            float t=fmodf(time*1.45f+i/3.0f,1),w=3+3*t;
+            float x=shoulder.x+(i-1)*7+2*sinf(TAU*t), y=shoulder.y-15*t;
+            oval(batch,x,y,w,.82f*w,0,RGBA(255,237,207,(Uint8)(220*(1-t))),RGBA(255,211,173,0));
+        }
+    }
     Point a={p.x,p.y+ry+4};
     if (boss) shape(r,(Point[]){{a.x,a.y-3},{a.x+4,a.y},{a.x,a.y+3},{a.x-4,a.y}},4,accent);
     else shape(r,(Point[]){{a.x-6,a.y+3},{a.x+6,a.y+3},{a.x,a.y-3}},3,RGBA(255,238,183,232));
@@ -565,9 +707,12 @@ static void pig_draw(GeometryBatch *batch,const Game *g,bool boss,SceneLanguage 
     int x=(int)p.x,y=(int)(p.y-101*radius-24);
     bool zh=language==SCENE_ZH;
     if (boss && g->boss_mode==BOSS_AIM) {
-        bool locked=g->boss_timer<=BOSS_AIM_LOCK;
+        bool locked=g->boss_timer<=game_aim_lock(g);
         const char *label=locked?(zh?"已锁定！侧闪":"LOCKED! DODGE"):(zh?"要冲了！":"CHARGE!");
         ui_marker(r,x,y,label,locked?RGB(255,197,113):RGB(255,157,107),1-g->boss_timer/AIM_TIME);
+    } else if (boss && g->boss_mode==BOSS_MELEE_WINDUP) {
+        const char *label=g->boss_melee_swing==2?(zh?"第二顶！":"TUSK 2/2!"):(zh?"近身顶击！":"TUSK 1/2!");
+        ui_marker(r,x,y,label,RGB(255,216,127),melee_progress(g));
     } else if (pig->impact.time<=0) {
         if (boss && g->boss_mode==BOSS_EAT) ui_marker(r,x,y,zh?"大野猪在吃":"RIVAL EATING",RGB(242,189,109),g->boss_eat_progress);
         if (!boss && g->eat_slot>=0) ui_marker(r,x,y,zh?"进食中":"EATING",RGB(177,225,136),g->eat_progress);
@@ -599,6 +744,19 @@ static void debris_draw(GeometryBatch *batch,const Debris *d)
 static void ripple_draw(GeometryBatch *batch,const ImpactRipple *wave)
 {
     float life=sat(wave->remaining/wave->lifetime),age=1-life;
+    if (wave->opening_hit) {
+        unsigned n=wave->opening_hit;
+        bool peak=n==OPENING_HIT_LIMIT;
+        SDL_Color tint=n<5 ? RGB(141,227,200) : peak ? RGB(255,227,147) : RGB(239,178,122);
+        tint.a=(Uint8)(197*life);
+        float radius=.26f+age*(.53f+.06f*n);
+        ground_ring(batch,wave->pos,radius,peak?.09f:.056f,tint,true,age*.55f);
+        if (n==5 || peak) {
+            tint.a=(Uint8)(139*life);
+            ground_ring(batch,wave->pos,.21f+.66f*radius,.047f,tint,false,0);
+        }
+        return;
+    }
     if (wave->kind==IMPACT_GRAZE) {
         batch_flush(batch);
         Vec2 d=wave->direction;
@@ -624,7 +782,8 @@ static void ripple_draw(GeometryBatch *batch,const ImpactRipple *wave)
     if (wave->combo) {
         unsigned tier=SDL_min(wave->combo,5u);
         bool finisher=divine && wave->combo%3==0;
-        if (!divine) tone=mix(RGB(201,158,255),RGB(255,159,205),(tier-1)*.24f);
+        if (wave->kind==IMPACT_MELEE) tone=RGB(255,177,100);
+        else if (!divine) tone=mix(RGB(201,158,255),RGB(255,159,205),(tier-1)*.24f);
         tone.a=(Uint8)((122+16*tier)*life);
         float radius=.34f+age*(.87f+.22f*tier+finisher*.86f);
         ground_ring(batch,wave->pos,radius,.044f+.013f*tier,tone,true,(wave->combo%2?1:-1)*age*2);
@@ -654,6 +813,31 @@ static void ripple_draw(GeometryBatch *batch,const ImpactRipple *wave)
             Point b=scene_project((Vec2){wave->pos.x+outer*dx,wave->pos.y+outer*dy},h+.11f);
             leaf(batch,(Point){(a.x+b.x)*.5f,(a.y+b.y)*.5f},hypotf(b.x-a.x,b.y-a.y)*.5f,
                 atan2f(b.y-a.y,b.x-a.x),tone,tone);
+        }
+    }
+}
+
+/* Pin the bright contact to the strike, not to the camera. Only the opening's
+   tenth hit gets the ivory star; its long tail is the quieter ground ring. */
+static void opening_contact(GeometryBatch *batch,const ImpactRipple *wave)
+{
+    if (!wave->opening_hit || wave->remaining<=0) return;
+    float age=wave->lifetime-wave->remaining;
+    bool peak=wave->opening_hit==OPENING_HIT_LIMIT,half=wave->opening_hit==5;
+    float fade=sat(1-age/(peak?.18f:.11f));
+    if (fade<=0) return;
+    SDL_Color c=peak?RGB(255,247,207):wave->opening_hit>=5?RGB(255,190,135):RGB(177,243,213);
+    c.a=(Uint8)(240*fade);
+    Point p=scene_project(wave->pos,.60f);
+    float tilt=atan2f(wave->direction.y*.83f,wave->direction.x)+.72f;
+    float size=(8+.6f*wave->opening_hit+8*peak)*(.7f+.3f*fade);
+    leaf(batch,p,size,tilt,c,c);
+    if (half || peak) leaf(batch,p,size*.73f,tilt+TAU*.25f,c,c);
+    if (peak) {
+        for (int i=0;i<4;++i) {
+            float a=tilt+(i+.5f)*TAU/4;
+            Point end={p.x+cosf(a)*(16+9*(1-fade)),p.y+sinf(a)*(16+9*(1-fade))};
+            leaf(batch,end,4.2f*fade,a,c,c);
         }
     }
 }
@@ -718,10 +902,7 @@ void scene_draw(SDL_Renderer *r,SDL_Texture *ground,const Game *g,const SceneEff
     /* Ground effects go below depth-sorted scenery and boars. */
     for (int i=0;i<OBSTACLE_COUNT;++i) if (g->obstacles[i].broken)
         broken_ground(batch,&g->obstacles[i],9811u+(unsigned)i*23);
-    if (g->phase==GAME_RUNNING) {
-        batch_flush(batch);
-        telegraph(r,g);
-    }
+    for (int i=0;i<BUSH_COUNT;++i) bush_draw(batch,g,i,view->time);
     king_trail(batch,g,fx);
     king_halo(batch,g,fx,view->time,victory);
     unsigned ripples=SDL_min(fx->next_ripple,RIPPLE_CAP);
@@ -733,15 +914,18 @@ void scene_draw(SDL_Renderer *r,SDL_Texture *ground,const Game *g,const SceneEff
         terrain_marker(batch,&g->player,game_player_radius(g),view->time);
         terrain_marker(batch,&g->boss,game_boss_radius(g),view->time);
         combo_marker(batch,g,view->time);
+        batch_flush(batch);
+        telegraph(r,g); /* Threats must read over leaves and fading hit rings. */
     }
-    Item items[SDL_arraysize(scenery)+OBSTACLE_COUNT+FOOD_COUNT+DEBRIS_CAP+2];
+    Item items[SDL_arraysize(scenery)+OBSTACLE_COUNT+FOOD_SLOT_COUNT+DEBRIS_CAP+2];
     int count=0;
     for (unsigned i=0;i<SDL_arraysize(scenery);++i) { items[count]=scenery[i]; items[count++].index=(int)i+10; }
     for (int i=0;i<OBSTACLE_COUNT;++i) {
         const Obstacle *o=&g->obstacles[i];
         if (!o->broken) items[count++]=(Item){o->pos,o->tree?ITEM_TREE:ITEM_ROCK,i,o->tree?.65f:o->radius*1.36f};
     }
-    for (int i=0;i<FOOD_COUNT;++i) items[count++]=(Item){g->food[i].pos,ITEM_FOOD,i,1};
+    for (int i=0;i<FOOD_SLOT_COUNT;++i)
+        if (i<FOOD_COUNT || g->food[i].ripe) items[count++]=(Item){g->food[i].pos,ITEM_FOOD,i,1};
     for (int i=0;i<DEBRIS_CAP;++i) if (fx->debris[i].remaining>0) items[count++]=(Item){fx->debris[i].pos,ITEM_DEBRIS,i,1};
     items[count++]=(Item){g->player.pos,ITEM_PLAYER,0,1};
     items[count++]=(Item){g->boss.pos,ITEM_BOSS,0,1};
@@ -755,7 +939,14 @@ void scene_draw(SDL_Renderer *r,SDL_Texture *ground,const Game *g,const SceneEff
         Item it=items[i];
         Point p=scene_project(it.pos,0);
         switch (it.kind) {
-        case ITEM_TREE: tree(batch,p,it.size,3890u+(unsigned)it.index*349,view->time); break;
+        case ITEM_TREE:
+            tree(batch,p,it.size,3890u+(unsigned)it.index*349,view->time);
+            if (it.index<OBSTACLE_COUNT && g->fruit_dropped_at[it.index]==0) {
+                Point a={p.x,p.y-90*it.size};
+                oval(batch,a.x,a.y,8,7,.1f,RGB(255,166,88),RGB(181,50,44));
+                leaf(batch,(Point){a.x+3,a.y-7},4,-.43f,RGB(173,209,98),RGB(75,125,56));
+            }
+            break;
         case ITEM_ROCK: rock(batch,p,it.size,8939u+(unsigned)it.index*37); break;
         case ITEM_FOOD: food_draw(batch,g,it.index,view->time); break;
         case ITEM_PLAYER: pig_draw(batch,g,false,language,poses[0],view->time); break;
@@ -763,6 +954,8 @@ void scene_draw(SDL_Renderer *r,SDL_Texture *ground,const Game *g,const SceneEff
         case ITEM_DEBRIS: debris_draw(batch,&fx->debris[it.index]); break;
         }
     }
+    for (unsigned i=fx->next_ripple-ripples;i<fx->next_ripple;++i)
+        opening_contact(batch,&fx->ripples[i%RIPPLE_CAP]);
     victory_confetti(batch,g->player.pos,victory);
     for (unsigned i=0;i<39;++i) {
         float t=view->time*(5+noise(i+1091)*9);

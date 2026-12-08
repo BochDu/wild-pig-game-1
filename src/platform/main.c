@@ -33,7 +33,7 @@ typedef struct {
     SceneView view;
     Control held[SDL_NUM_SCANCODES];
     SceneLanguage language;
-    uint32_t seed;
+    uint32_t seed, pause_rng;
     SDL_AudioDeviceID audio;
     RunLog log;
     InputSource dash_source, combo_source, follow_sources[FOLLOW_QUEUE_SIZE];
@@ -159,8 +159,13 @@ static bool log_open(Session *s, const char *dir, const char *prefix, char path[
     }
     if (!s->log.file) return false;
     setvbuf(s->log.file, NULL, _IOFBF, 16384);
-    log_event(s, "session_start", "\"schema\":1,\"tick_hz\":%d,\"dash_cost\":%.0f,\"dash_min_energy\":%.0f,"
-        "\"dash_damage_multiplier\":%.0f", GAME_HZ, DASH_COST, UNSAFE_ENERGY, DASH_DAMAGE_MULTIPLIER);
+    log_event(s, "session_start", "\"schema\":3,\"tick_hz\":%d,\"dash_cost\":%.4f,\"dash_min_energy\":%.4f,"
+        "\"dash_cooldown_s\":%.4f,\"energy_per_jin\":%.4f,\"digest_jin_per_s\":%.4f,\"outer_loss_jin_per_s\":%.4f,"
+        "\"overtime_start_s\":%.4f,\"overtime_drain_per_s\":%.4f,\"rage_duration_s\":%.4f,\"tree_apple_regrow_s\":%.4f,"
+        "\"opening_first_bonus\":%.4f,\"opening_tap_cooldown_s\":%.4f,\"rage_mobility\":%.4f",
+        GAME_HZ, DASH_COST, UNSAFE_ENERGY, DASH_COOLDOWN, ENERGY_PER_JIN, DIGEST_RATE, OUTER_WEIGHT_LOSS,
+        OVERTIME_START, OVERTIME_DRAIN, BOSS_RAGE_TIME, TREE_APPLE_REGROW,
+        OPENING_FIRST_BONUS, OPENING_TAP_COOLDOWN, BOSS_RAGE_MOBILITY);
     log_flush(s);
     return s->log.file != NULL;
 }
@@ -178,8 +183,14 @@ static bool log_session_start(Session *s, const char *prefix, char path[LOG_PATH
 static const char *trace_result(TraceResult result)
 {
     static const char *names[] = {"accepted", "stunned", "already_dashing", "not_enough_stamina", "unsafe_stamina",
-        "blocked", "no_opening", "out_of_range", "interrupted"};
-    return names[result];
+        "blocked", "no_opening", "out_of_range", "interrupted", "cooldown"};
+    return (unsigned)result < SDL_arraysize(names) ? names[result] : "unknown";
+}
+
+static const char *impact_name(ImpactKind kind)
+{
+    static const char *names[] = {"none", "graze", "direct", "wall", "stagger", "combo", "royal", "break", [IMPACT_MELEE] = "melee"};
+    return (unsigned)kind < SDL_arraysize(names) && names[kind] ? names[kind] : "unknown";
 }
 
 static void log_game_trace(void *context, const GameTrace *e)
@@ -189,15 +200,16 @@ static void log_game_trace(void *context, const GameTrace *e)
     const Pig *pig = e->rival ? &g->boss : &g->player;
     const char *actor = e->rival ? "rival" : "player";
     float weight = e->rival ? g->boss_weight : g->weight;
-    static const char *impact_names[] = {"none", "graze", "direct", "wall", "stagger", "combo", "royal", "break"};
     switch (e->kind) {
     case TRACE_DASH_AIM:
-        log_event(s, "dash_aim", "\"actor\":\"%s\",\"distance\":%.4f,\"energy\":%.4f", actor, e->aim_distance, pig->energy);
+        log_event(s, "dash_aim", "\"actor\":\"%s\",\"distance\":%.4f,\"energy\":%.4f,\"aim_offset_rad\":%.4f",
+            actor, e->aim_distance, pig->energy, g->boss_aim_offset);
         break;
     case TRACE_DASH:
         log_event(s, "dash", "\"actor\":\"%s\",\"source\":\"%s\",\"result\":\"%s\",\"energy_cost\":%.4f,"
-            "\"energy_after\":%.4f,\"weight\":%.4f,\"royal\":%s", actor, e->rival ? "ai" : input_name(s->dash_source),
-            trace_result(e->dash.result), e->dash.cost, e->dash.energy, weight, json_bool(!e->rival && g->ascended));
+            "\"energy_after\":%.4f,\"max_energy\":%.4f,\"cooldown_s\":%.4f,\"weight\":%.4f,\"royal\":%s",
+            actor, e->rival ? "ai" : input_name(s->dash_source), trace_result(e->dash.result), e->dash.cost, e->dash.energy,
+            game_max_energy(weight), pig->dash_cooldown, weight, json_bool(!e->rival && g->ascended));
         break;
     case TRACE_HIT: {
         const Impact *hit = &e->hit.impact;
@@ -206,15 +218,15 @@ static void log_game_trace(void *context, const GameTrace *e)
         log_event(s, "hit", "\"attacker\":\"%s\",\"target\":\"%s\",\"kind\":\"%s\",\"clash\":%s,\"combo\":%u,\"source\":\"%s\","
             "\"dash_cost\":%.4f,\"energy_requested\":%.4f,\"energy_loss\":%.4f,\"energy_after\":%.4f,\"pending_loss\":%.4f,"
             "\"attacker_weight\":%.4f,\"target_weight\":%.4f,\"strength\":%.4f,\"x\":%.4f,\"y\":%.4f",
-            e->rival ? "player" : "rival", actor, impact_names[hit->kind], json_bool(e->hit.clash), hit->combo,
-            hit->combo ? input_name(s->combo_source) : "simulation", dash_cost, e->hit.requested, hit->energy_loss,
+            e->rival ? "player" : "rival", actor, impact_name(hit->kind), json_bool(e->hit.clash), hit->combo,
+            hit->kind == IMPACT_MELEE ? "ai" : hit->combo ? input_name(s->combo_source) : "simulation", dash_cost, e->hit.requested, hit->energy_loss,
             pig->energy, e->hit.pending_loss, e->rival ? g->weight : g->boss_weight, weight, e->hit.strength, hit->pos.x, hit->pos.y);
         break;
     }
     case TRACE_TERRAIN:
         log_event(s, "terrain", "\"actor\":\"%s\",\"kind\":\"%s\",\"slot\":%d,\"obstacle\":\"%s\",\"speed\":%.4f,"
             "\"weight_loss\":%.4f,\"weight_after\":%.4f,\"pending_loss\":%.4f,\"opening_s\":%.4f",
-            actor, impact_names[e->terrain.kind], e->terrain.slot, g->obstacles[e->terrain.slot].tree ? "tree" : "rock",
+            actor, impact_name(e->terrain.kind), e->terrain.slot, g->obstacles[e->terrain.slot].tree ? "tree" : "rock",
             e->terrain.speed, e->terrain.weight_loss, weight, e->terrain.pending_loss, e->terrain.opening);
         break;
     case TRACE_MEAL: {
@@ -237,12 +249,15 @@ static void log_game_trace(void *context, const GameTrace *e)
 static void log_state(Session *s)
 {
     const Game *g = &s->game;
-    static const char *modes[] = {"forage", "press", "aim", "dash", "recover", "eat"};
-    log_event(s, "state", "\"player\":{\"energy\":%.4f,\"weight\":%.4f,\"pending\":%.4f,\"x\":%.4f,\"y\":%.4f,\"opening_s\":%.4f},"
-        "\"rival\":{\"energy\":%.4f,\"weight\":%.4f,\"pending\":%.4f,\"x\":%.4f,\"y\":%.4f,\"opening_s\":%.4f,\"mode\":\"%s\"},"
-        "\"royal\":%s,\"combo\":%u", g->player.energy, g->weight, g->pending, g->player.pos.x, g->player.pos.y,
-        g->player.counter_window, g->boss.energy, g->boss_weight, g->boss_pending, g->boss.pos.x, g->boss.pos.y,
-        g->boss.counter_window, modes[g->boss_mode], json_bool(g->ascended), g->combo_count);
+    static const char *modes[] = {"forage", "press", "aim", "dash", "recover", "eat", "challenge", "pivot", [BOSS_MELEE_WINDUP] = "melee_windup"};
+    const char *mode = (unsigned)g->boss_mode < SDL_arraysize(modes) && modes[g->boss_mode] ? modes[g->boss_mode] : "unknown";
+    log_event(s, "state", "\"player\":{\"energy\":%.4f,\"max_energy\":%.4f,\"weight\":%.4f,\"pending\":%.4f,\"x\":%.4f,\"y\":%.4f,\"opening_s\":%.4f},"
+        "\"rival\":{\"energy\":%.4f,\"max_energy\":%.4f,\"weight\":%.4f,\"pending\":%.4f,\"x\":%.4f,\"y\":%.4f,\"opening_s\":%.4f,\"mode\":\"%s\",\"rage_left_s\":%.4f,\"melee_swing\":%u},"
+        "\"follow_up\":\"%s\",\"opening_hits\":%u,\"royal\":%s,\"combo\":%u,\"overtime\":%s", g->player.energy, game_max_energy(g->weight), g->weight, g->pending,
+        g->player.pos.x, g->player.pos.y, g->player.counter_window, g->boss.energy, game_max_energy(g->boss_weight),
+        g->boss_weight, g->boss_pending, g->boss.pos.x, g->boss.pos.y, g->boss.counter_window, mode, g->boss_rage_left,
+        g->boss_mode == BOSS_MELEE_WINDUP ? (unsigned)g->boss_melee_swing : 0u,
+        trace_result(game_follow_up_status(g)), g->opening_hits, json_bool(g->ascended), g->combo_count, json_bool(g->time >= OVERTIME_START));
 }
 
 static void log_match_end(Session *s, const char *reason)
@@ -269,7 +284,7 @@ static void log_action(Session *s, const char *action, InputSource source, const
     log_event(s, "action", "\"action\":\"%s\",\"source\":\"%s\",\"result\":\"%s\"", action, input_name(source), result);
 }
 
-enum { IMPACT_AUDIO_RATE = 24000, AUDIO_ASCEND = IMPACT_BREAK + 1, AUDIO_WIN, AUDIO_CLIP_SAMPLES = 18000 };
+enum { IMPACT_AUDIO_RATE = 24000, AUDIO_ASCEND = IMPACT_MELEE + 1, AUDIO_WIN, AUDIO_CLIP_SAMPLES = 18000 };
 
 static SDL_AudioDeviceID open_impact_audio(void)
 {
@@ -285,12 +300,14 @@ static void impact_sound(Session *s, bool evolved, bool won, unsigned broken)
         [IMPACT_GRAZE] = {2, .075f, 285, .17f, .68f}, [IMPACT_HIT] = {3, .185f, 110, .36f, .26f},
         [IMPACT_WALL] = {1, .11f, 165, .24f, .44f}, [IMPACT_COUNTER] = {4, .245f, 150, .34f, .59f},
         [IMPACT_COMBO] = {5, .095f, 215, .32f, .25f}, [IMPACT_DIVINE] = {7, .21f, 145, .49f, .19f},
+        [IMPACT_MELEE] = {4, .13f, 130, .35f, .42f},
         [IMPACT_BREAK] = {6, .25f, 160, .44f, .69f}, [AUDIO_ASCEND] = {8, .54f, 196, .44f, .20f},
         [AUDIO_WIN] = {9, .74f, 392, .49f, .07f}
     };
     const Impact *hit = &s->game.player.impact, *rival = &s->game.boss.impact;
     int kind = hit->time == IMPACT_NOTICE_TIME ? hit->kind : IMPACT_NONE;
-    if (rival->time == IMPACT_NOTICE_TIME && sound[rival->kind].priority > sound[kind].priority) {
+    if (rival->time == IMPACT_NOTICE_TIME &&
+        (sound[rival->kind].priority > sound[kind].priority || rival->opening_hit > 0)) {
         hit = rival;
         kind = hit->kind;
     }
@@ -305,9 +322,11 @@ static void impact_sound(Session *s, bool evolved, bool won, unsigned broken)
         SDL_ClearQueuedAudio(s->audio);
     const float tau = 6.2831853f;
     bool combo = (kind == IMPACT_COMBO || kind == IMPACT_DIVINE) && hit->combo > 0;
-    bool finisher = combo && kind == IMPACT_DIVINE && hit->combo % 3 == 0;
+    unsigned opening_hit = (kind == IMPACT_COMBO || kind == IMPACT_HIT) && hit == rival ? hit->opening_hit : 0;
+    bool finisher = opening_hit == OPENING_HIT_LIMIT || (combo && kind == IMPACT_DIVINE && hit->combo % 3 == 0);
     float freq = sound[kind].frequency;
-    if (combo) freq *= 1 + .19f * SDL_min(hit->combo - 1, 5u);
+    if (opening_hit) freq *= 1 + .10f * (opening_hit - 1);
+    else if (combo) freq *= 1 + .19f * SDL_min(hit->combo - 1, 5u);
     else if (wood && kind == IMPACT_BREAK) freq *= .66f;
     float pcm[AUDIO_CLIP_SAMPLES], filtered = 0;
     uint32_t noise = s->game.rng;
@@ -321,8 +340,9 @@ static void impact_sound(Session *s, bool evolved, bool won, unsigned broken)
         float envelope = (1 - u) * (1 - u) * fminf(1, i / 24.0f);
         float texture = kind == IMPACT_GRAZE ? grain : filtered;
         if (kind == IMPACT_COUNTER) tone = .68f * tone + .32f * sinf(tau * 413 * t);
-        else if (combo) {
+        else if (combo || opening_hit) {
             tone = .61f * tone + .39f * sinf(tau * freq * 2.02f * t);
+            if (opening_hit >= 5) tone = .78f * tone + .22f * sinf(tau * freq * 1.5f * t);
             if (finisher) tone = .58f * tone + .42f * sinf(tau * 72 * t * (1 - .42f * u));
         } else if (kind == IMPACT_BREAK) {
             float rattle = fmaxf(0, cosf(tau * (wood ? 31 : 43) * t));
@@ -429,6 +449,8 @@ static void restart_from(Session *s, InputSource source)
 
 static void toggle_language(Session *s, InputSource source)
 {
+    if (s->game.phase != GAME_READY) return;
+    set_prompt(s, source);
     s->language = s->language == SCENE_ZH ? SCENE_EN : SCENE_ZH;
     log_event(s, "language", "\"source\":\"%s\",\"language\":\"%s\"", input_name(source), s->language == SCENE_ZH ? "zh" : "en");
 }
@@ -440,6 +462,14 @@ static void set_paused(Session *s, bool paused, InputSource source)
     s->dash = s->ascend_requested = false;
     s->follow_ups = 0;
     if (paused) {
+        /* Cosmetic stream only. Skip the last rule, even across match restarts. */
+        bool first = s->pause_rng == 0;
+        uint32_t x = first ? (s->seed ? s->seed : 1u) : s->pause_rng;
+        x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+        s->pause_rng = x;
+        unsigned n = ui_pause_rule_count();
+        unsigned pick = x % (first ? n : n - 1);
+        s->view.pause_rule = pick + (!first && pick >= s->view.pause_rule);
         s->view.intro_remaining = 0;
         if (s->audio) SDL_ClearQueuedAudio(s->audio);
     }
@@ -545,7 +575,7 @@ static void controller_button_event(Session *s, const SDL_ControllerButtonEvent 
     case SDL_CONTROLLER_BUTTON_A: set_prompt(s, INPUT_XBOX); confirm_from(s, INPUT_XBOX); break;
     case SDL_CONTROLLER_BUTTON_X: set_prompt(s, INPUT_XBOX); request_combo(s, INPUT_XBOX); break;
     case SDL_CONTROLLER_BUTTON_START: set_prompt(s, INPUT_XBOX); set_paused(s, !s->paused, INPUT_XBOX); break;
-    case SDL_CONTROLLER_BUTTON_Y: set_prompt(s, INPUT_XBOX); toggle_language(s, INPUT_XBOX); break;
+    case SDL_CONTROLLER_BUTTON_Y: toggle_language(s, INPUT_XBOX); break;
     case SDL_CONTROLLER_BUTTON_BACK: set_prompt(s, INPUT_XBOX); restart_from(s, INPUT_XBOX); break;
     case SDL_CONTROLLER_BUTTON_DPAD_UP: case SDL_CONTROLLER_BUTTON_DPAD_DOWN:
     case SDL_CONTROLLER_BUTTON_DPAD_LEFT: case SDL_CONTROLLER_BUTTON_DPAD_RIGHT:
@@ -613,7 +643,6 @@ static void handle_event(Session *s, const SDL_Event *event)
     }
     if (event->key.repeat) return;
     if (scan == SDL_SCANCODE_F2 || key == SDLK_F2) {
-        set_prompt(s, INPUT_KEYBOARD);
         toggle_language(s, INPUT_KEYBOARD);
         return;
     }
@@ -692,7 +721,9 @@ static void simulation_step(Session *s)
         log_move(s, move, (keyboard_move ? 1u : 0u) | (controller_move ? 2u : 0u));
         if (s->ascend_requested) log_event(s, "ascend_request", "\"source\":\"keyboard\"");
     }
-    bool evolved = s->game.ascended;
+    bool evolved = s->game.ascended, was_overtime = s->game.time >= OVERTIME_START;
+    bool was_raging = s->game.boss_rage_left > 0;
+    unsigned previous_swing = s->game.boss_mode == BOSS_MELEE_WINDUP ? s->game.boss_melee_swing : 0;
     unsigned broken = s->effects.broken_mask;
     bool follow_up = s->follow_ups > 0;
     if (follow_up) {
@@ -710,6 +741,13 @@ static void simulation_step(Session *s)
     evolved = !evolved && s->game.ascended;
     bool won = s->game.phase == GAME_WON;
     if (s->log.file) {
+        if (s->game.boss_mode == BOSS_MELEE_WINDUP && s->game.boss_melee_swing != previous_swing)
+            log_event(s, "melee_windup", "\"swing\":%u,\"windup_s\":%.4f,\"face_x\":%.4f,\"face_y\":%.4f,\"reach\":%.4f",
+                (unsigned)s->game.boss_melee_swing, s->game.boss_timer, s->game.boss.face.x, s->game.boss.face.y,
+                game_boss_melee_reach(&s->game));
+        if (was_raging != (s->game.boss_rage_left > 0))
+            log_event(s, was_raging ? "rage_end" : "rage_start", "\"rage_left_s\":%.4f", s->game.boss_rage_left);
+        if (!was_overtime && s->game.time >= OVERTIME_START) log_event(s, "overtime_start", NULL);
         if (s->game.phase != GAME_RUNNING) {
             static const char *reasons[] = {"none", "player_exhausted", "ring_out", "rival_exhausted"};
             log_match_end(s, reasons[s->game.end]);
@@ -781,7 +819,7 @@ static bool king_shortcut_input_test(void)
         poll_events(&s);
         simulation_step(&s);
         if (s.game.phase != GAME_RUNNING || s.game.end != END_NONE || !s.game.ascended ||
-            s.game.weight != GOAL_WEIGHT || s.game.player.energy != FULL_ENERGY || s.game.player.stun != 0 ||
+            s.game.weight != GOAL_WEIGHT || s.game.player.energy != game_max_energy(GOAL_WEIGHT) || s.game.player.stun != 0 ||
             s.effects.ascension_remaining <= 0) return false;
 
         if (!push_key(SDL_KEYDOWN, SDL_SCANCODE_R, SDLK_r) ||
@@ -792,6 +830,19 @@ static bool king_shortcut_input_test(void)
             s.effects.ascension_remaining != 0) return false;
     }
     return true;
+}
+
+static bool language_keys_ignored(Session *s)
+{
+    SceneLanguage before = s->language;
+    s->view.input = SCENE_XBOX;
+    if (!push_key(SDL_KEYDOWN, SDL_SCANCODE_F2, SDLK_F2) || !push_key(SDL_KEYUP, SDL_SCANCODE_F2, SDLK_F2)) return false;
+    poll_events(s);
+    if (s->language != before || s->view.input != SCENE_XBOX) return false;
+    s->view.input = SCENE_KEYBOARD_MOUSE;
+    if (!tap_controller(s, SDL_CONTROLLER_BUTTON_Y)) return false;
+    poll_events(s);
+    return s->language == before && s->view.input == SCENE_KEYBOARD_MOUSE;
 }
 
 static bool controller_smoke_controls(Session *s)
@@ -809,6 +860,11 @@ static bool controller_smoke_controls(Session *s)
         !virtual_axis(s, -9500) || s->view.input != SCENE_KEYBOARD_MOUSE ||
         !virtual_axis(s, 0) || s->stick_x != 0 || s->view.input != SCENE_KEYBOARD_MOUSE)
         return SDL_SetError("Held stick reclaimed Xbox prompts after keyboard input") == 0;
+    if (!push_controller_button(s->controller_id, SDL_CONTROLLERBUTTONDOWN, SDL_CONTROLLER_BUTTON_Y) ||
+        !push_controller_button(s->controller_id, SDL_CONTROLLERBUTTONDOWN, SDL_CONTROLLER_BUTTON_Y) ||
+        !push_controller_button(s->controller_id, SDL_CONTROLLERBUTTONUP, SDL_CONTROLLER_BUTTON_Y)) return false;
+    poll_events(s);
+    if (s->language != SCENE_ZH || s->view.input != SCENE_XBOX || s->game.phase != GAME_READY) return false;
     if (!virtual_axis(s, 16000) || s->view.input != SCENE_XBOX || !virtual_axis(s, 0)) return false;
     smoke_motion_lane(&s->game);
     if (!tap_controller(s, SDL_CONTROLLER_BUTTON_A)) return false;
@@ -839,19 +895,17 @@ static bool controller_smoke_controls(Session *s)
     if (!tap_controller(s, SDL_CONTROLLER_BUTTON_X)) return false;
     poll_events(s);
     simulation_step(s);
-    if (s->game.combo_count != 1 || energy - s->game.boss.energy < 11) return false;
+    if (s->game.combo_count != 1 || s->game.boss.impact.kind != IMPACT_COMBO ||
+        s->game.boss.impact.energy_loss <= 0 || energy - s->game.boss.energy != s->game.boss.impact.energy_loss) return false;
 
     if (!tap_controller(s, SDL_CONTROLLER_BUTTON_START)) return false;
     poll_events(s);
-    if (!s->paused || s->view.input != SCENE_XBOX || !tap_controller(s, SDL_CONTROLLER_BUTTON_A)) return false;
+    if (!s->paused || s->view.input != SCENE_XBOX || !language_keys_ignored(s) ||
+        !tap_controller(s, SDL_CONTROLLER_BUTTON_A)) return false;
     poll_events(s);
     if (s->paused || s->dash || s->view.input != SCENE_XBOX) return false;
 
-    if (!push_controller_button(s->controller_id, SDL_CONTROLLERBUTTONDOWN, SDL_CONTROLLER_BUTTON_Y) ||
-        !push_controller_button(s->controller_id, SDL_CONTROLLERBUTTONDOWN, SDL_CONTROLLER_BUTTON_Y) ||
-        !push_controller_button(s->controller_id, SDL_CONTROLLERBUTTONUP, SDL_CONTROLLER_BUTTON_Y)) return false;
-    poll_events(s);
-    if (s->language != SCENE_ZH) return false;
+    if (!language_keys_ignored(s)) return false;
 
     uint32_t seed = s->seed;
     if (!tap_controller(s, SDL_CONTROLLER_BUTTON_BACK)) return false;
@@ -869,11 +923,13 @@ static bool controller_smoke_controls(Session *s)
         s->view.victory_time = 0;
         seed = s->seed;
         if (phase == GAME_WON) {
+            if (!language_keys_ignored(s)) return false;
             if (!tap_controller(s, SDL_CONTROLLER_BUTTON_A)) return false;
             poll_events(s);
             if (s->game.phase != GAME_WON || s->seed != seed) return false;
             view_step(s, SCENE_VICTORY_TIME);
         }
+        if (!language_keys_ignored(s)) return false;
         if (!tap_controller(s, SDL_CONTROLLER_BUTTON_A)) return false;
         poll_events(s);
         if (s->game.phase != GAME_READY || s->seed != seed + 1 || s->view.input != SCENE_XBOX) return false;
@@ -899,9 +955,31 @@ static bool controller_smoke_test(void)
     return ok;
 }
 
+static bool pause_rule_input_test(void)
+{
+    Session s = {.seed = 7, .language = SCENE_ZH};
+    reset_run(&s);
+    SDL_Event click = {.button = {.type = SDL_MOUSEBUTTONDOWN, .button = SDL_BUTTON_LEFT, .x = 640, .y = 590}};
+    handle_event(&s, &click);
+    if (s.game.phase != GAME_RUNNING || s.dash || s.follow_ups) return false;
+    uint32_t game_rng = s.game.rng;
+    unsigned previous = ui_pause_rule_count();
+    for (int i = 0; i < 48; ++i) {
+        set_paused(&s, true, INPUT_KEYBOARD);
+        unsigned rule = s.view.pause_rule;
+        if (!s.paused || previous == rule || rule >= ui_pause_rule_count()) return false;
+        set_paused(&s, true, INPUT_SYSTEM); /* Focus loss during an existing pause. */
+        view_step(&s, .8f);
+        if (s.view.pause_rule != rule || s.game.rng != game_rng) return false;
+        set_paused(&s, false, INPUT_XBOX);
+        previous = rule;
+    }
+    return true;
+}
+
 static bool input_smoke_test(void)
 {
-    if (!king_shortcut_input_test()) return false;
+    if (!king_shortcut_input_test() || !pause_rule_input_test()) return false;
     static const struct { SDL_Scancode scan; SDL_Keycode key; Vec2 expected; } cases[] = {
         {SDL_SCANCODE_W, SDLK_UNKNOWN, {0, -1}}, {SDL_SCANCODE_A, SDLK_UNKNOWN, {-1, 0}},
         {SDL_SCANCODE_S, SDLK_UNKNOWN, {0, 1}}, {SDL_SCANCODE_D, SDLK_UNKNOWN, {1, 0}},
@@ -991,7 +1069,9 @@ static bool input_smoke_test(void)
     poll_events(&s);
     simulation_step(&s);
     float energy = s.game.boss.energy;
-    if (s.game.combo_count != 1 || before_combo - energy < 11) return false;
+    if (s.game.combo_count != 1 || s.game.boss.impact.kind != IMPACT_COMBO ||
+        s.game.boss.impact.energy_loss < OPENING_FIRST_BONUS || before_combo - energy != s.game.boss.impact.energy_loss ||
+        game_follow_up_status(&s.game) != TRY_COOLDOWN) return false;
     for (int i = 0; i < 8; ++i) {
         if (SDL_PushEvent(&repeat) != 1) return false;
         poll_events(&s);
@@ -1005,9 +1085,23 @@ static bool input_smoke_test(void)
         !push_key(SDL_KEYUP, SDL_SCANCODE_RETURN, SDLK_RETURN)) return false;
     poll_events(&s);
     simulation_step(&s);
-    if (s.game.combo_count != 2 || s.follow_ups != 1) return false;
+    if (s.game.combo_count != 1 || s.follow_ups != 1) return false;
     simulation_step(&s);
-    if (s.game.combo_count != 3 || s.follow_ups != 0) return false;
+    if (s.game.combo_count != 1 || s.follow_ups != 0 || s.game.boss.energy != energy) return false;
+
+    /* Ten ticks have elapsed since the first hit. Tap on the first legal tick. */
+    int elapsed = 10, interval = (int)ceilf(OPENING_TAP_COOLDOWN * GAME_HZ);
+    for (unsigned hit = 2; hit <= 4; ++hit) {
+        for (; elapsed + 1 < interval; ++elapsed) simulation_step(&s);
+        if (game_follow_up_status(&s.game) != TRY_COOLDOWN ||
+            !push_key(SDL_KEYDOWN, SDL_SCANCODE_RETURN, SDLK_RETURN) ||
+            !push_key(SDL_KEYUP, SDL_SCANCODE_RETURN, SDLK_RETURN)) return false;
+        poll_events(&s);
+        simulation_step(&s);
+        if (s.game.opening_hits != hit || s.game.combo_count != hit || s.game.boss.energy >= energy) return false;
+        energy = s.game.boss.energy;
+        elapsed = 0;
+    }
 
     s.game.boss.counter_window = GAME_STEP;
     energy = s.game.boss.energy;
@@ -1060,10 +1154,10 @@ static int exercise_log_sample(Session *s)
     Game *g = &s->game;
     smoke_motion_lane(g);
     start_from(s, INPUT_KEYBOARD);
-    g->player.energy = 40;
+    g->player.energy = UNSAFE_ENERGY - 1;
     request_dash(s, INPUT_KEYBOARD);
     simulation_step(s);
-    g->player.energy = 15;
+    g->player.energy = DASH_COST - 1;
     request_dash(s, INPUT_KEYBOARD);
     simulation_step(s);
     g->player.energy = UNSAFE_ENERGY;
@@ -1075,6 +1169,8 @@ static int exercise_log_sample(Session *s)
     g->player.pos = (Vec2){0, 0};
     g->player.drive = (Vec2){0};
     g->player.dash = 0;
+    request_dash(s, INPUT_KEYBOARD);
+    simulation_step(s); /* A second tap before cooldown ends must be rejected. */
     g->boss.pos = (Vec2){1.3f, 0};
     set_prompt(s, INPUT_XBOX);
     request_combo(s, INPUT_XBOX);
@@ -1083,8 +1179,16 @@ static int exercise_log_sample(Session *s)
     set_prompt(s, INPUT_KEYBOARD);
     request_combo(s, INPUT_KEYBOARD);
     simulation_step(s);
-    simulation_step(s);
-    if (g->combo_count != 2) return SDL_SetError("Log sample did not land both combo inputs");
+    simulation_step(s); /* The queued keyboard tap followed the Xbox hit too soon. */
+    if (g->combo_count != 1 || game_follow_up_status(g) != TRY_COOLDOWN)
+        return SDL_SetError("Log sample did not reject the early follow-up");
+    log_state(s);
+    for (unsigned hit = 2; hit <= 4; ++hit) {
+        for (int i = 0; i < (int)ceilf(OPENING_TAP_COOLDOWN * GAME_HZ); ++i) simulation_step(s);
+        request_combo(s, INPUT_KEYBOARD);
+        simulation_step(s);
+        if (g->opening_hits != hit) return SDL_SetError("Log sample missed opening hit %u", hit);
+    }
 
     g->food[0] = (Food){.pos = g->player.pos, .kind = BERRY, .ripe = true};
     g->eat_slot = 0;
@@ -1104,12 +1208,14 @@ static int exercise_log_sample(Session *s)
     if (s->log.tick != tick) return SDL_SetError("Paused match advanced the log clock");
     set_paused(s, false, INPUT_XBOX);
     for (; tick < GAME_HZ; ++tick) simulation_step(s);
+    g->time = OVERTIME_START - GAME_STEP * .5f;
+    simulation_step(s);
 
     restart_from(s, INPUT_XBOX);
     smoke_layout(g);
     g->weight = g->boss_weight = 100;
-    g->player = (Pig){.pos = {-.4f, 0}, .face = {1, 0}, .drive = {8, 0}, .energy = 8, .dash = .2f, .dash_spent = DASH_COST};
-    g->boss = (Pig){.pos = {.4f, 0}, .face = {-1, 0}, .drive = {-8, 0}, .energy = 4, .dash = .2f, .dash_spent = DASH_COST};
+    g->player = (Pig){.pos = {-.4f, 0}, .face = {1, 0}, .drive = {8, 0}, .energy = 1, .dash = .2f, .dash_spent = DASH_COST};
+    g->boss = (Pig){.pos = {.4f, 0}, .face = {-1, 0}, .drive = {-8, 0}, .energy = .5f, .dash = .2f, .dash_spent = DASH_COST};
     g->boss_mode = BOSS_DASH;
     g->boss_timer = .2f;
     simulation_step(s);
@@ -1120,6 +1226,19 @@ static int exercise_log_sample(Session *s)
     s->ascend_requested = true;
     simulation_step(s);
     if (!g->ascended || g->phase != GAME_RUNNING) return SDL_SetError("Log sample did not evolve without winning");
+
+    restart_from(s, INPUT_KEYBOARD);
+    smoke_layout(g);
+    g->boss_mode = BOSS_PRESS;
+    g->boss.dash_cooldown = DASH_COOLDOWN;
+    g->player.pos = (Vec2){1.15f, 0};
+    g->boss.pos = (Vec2){0, 0};
+    simulation_step(s);
+    if (g->boss_mode != BOSS_MELEE_WINDUP) return SDL_SetError("Expected a close-range windup");
+    log_state(s);
+    for (int i = 0; i < GAME_HZ && g->boss_mode == BOSS_MELEE_WINDUP; ++i) simulation_step(s);
+    if (g->player.impact.kind != IMPACT_MELEE || g->player.impact.combo != 2)
+        return SDL_SetError("Log sample did not land both rival tusks");
     log_match_end(s, "quit");
     log_event(s, "session_end", NULL);
     return 0;
@@ -1150,32 +1269,53 @@ static int log_smoke_test(bool use_gameplay_directory)
     SDL_RWclose(file);
     if (!read) return SDL_SetError("Could not read the log sample");
     data[size] = '\0';
-    static const char *checks[] = {
-        "\"event\":\"session_start\",\"match\":0,\"tick\":0,\"schema\":1,\"tick_hz\":120",
-        "\"event\":\"match_start\",\"match\":1,\"tick\":0,\"seed\":71",
+    char accepted[112], player_cap[96], rival_cap[96];
+    snprintf(accepted, sizeof accepted, "\"result\":\"accepted\",\"energy_cost\":%.4f,\"energy_after\":%.4f",
+        DASH_COST, UNSAFE_ENERGY - DASH_COST);
+    snprintf(player_cap, sizeof player_cap, "\"player\":{\"energy\":%.4f,\"max_energy\":%.4f",
+        game_max_energy(START_WEIGHT), game_max_energy(START_WEIGHT));
+    snprintf(rival_cap, sizeof rival_cap, "\"rival\":{\"energy\":%.4f,\"max_energy\":%.4f",
+        game_max_energy(BOSS_START_WEIGHT), game_max_energy(BOSS_START_WEIGHT));
+    const char *checks[] = {
+        "\"event\":\"session_start\",\"match\":0,\"tick\":0,\"schema\":3", "\"rage_duration_s\":", "\"tree_apple_regrow_s\":",
+        "\"opening_first_bonus\":18.0000,\"opening_tap_cooldown_s\":0.2400,\"rage_mobility\":2.0000",
+        "\"event\":\"match_start\",\"match\":1,\"tick\":0,\"seed\":71", player_cap, rival_cap,
         "\"result\":\"unsafe_stamina\",\"energy_cost\":0.0000",
         "\"result\":\"not_enough_stamina\",\"energy_cost\":0.0000",
-        "\"result\":\"accepted\",\"energy_cost\":18.0000,\"energy_after\":35.0000",
+        accepted, "\"result\":\"cooldown\",\"energy_cost\":0.0000",
         "\"action\":\"combo\",\"source\":\"xbox\",\"result\":\"no_opening\"",
         "\"kind\":\"combo\",\"clash\":false,\"combo\":1,\"source\":\"xbox\"",
-        "\"kind\":\"combo\",\"clash\":false,\"combo\":2,\"source\":\"keyboard\"",
+        "\"event\":\"rage_start\"", "\"event\":\"combo_rejected\"", "\"source\":\"keyboard\",\"reason\":\"cooldown\"",
+        "\"follow_up\":\"cooldown\",\"opening_hits\":1", "\"kind\":\"combo\",\"clash\":false,\"combo\":2,\"source\":\"keyboard\"",
+        "\"kind\":\"combo\",\"clash\":false,\"combo\":4,\"source\":\"keyboard\"",
         "\"food\":\"berry\",\"energy_gain\":9.0000,\"pending_gain\":10.0000",
         "\"kind\":\"stagger\",\"slot\":0,\"obstacle\":\"tree\"",
-        "\"event\":\"state\",\"match\":1,\"tick\":120",
+        "\"event\":\"state\",\"match\":1,\"tick\":120", "\"event\":\"overtime_start\"", "\"overtime\":true",
         "\"outcome\":\"abandoned\",\"reason\":\"restart\"",
         "\"event\":\"match_start\",\"match\":2,\"tick\":0,\"seed\":72",
         "\"event\":\"hit\",\"match\":2,\"tick\":1,\"attacker\":\"rival\",\"target\":\"player\"",
-        "\"dash_cost\":18.0000,\"energy_requested\":54.0000,\"energy_loss\":8.0000,\"energy_after\":0.0000",
+        "\"energy_loss\":1.0000,\"energy_after\":0.0000",
         "\"event\":\"hit\",\"match\":2,\"tick\":1,\"attacker\":\"player\",\"target\":\"rival\"",
-        "\"dash_cost\":18.0000,\"energy_requested\":54.0000,\"energy_loss\":4.0000,\"energy_after\":0.0000",
+        "\"energy_loss\":0.5000,\"energy_after\":0.0000",
         "\"event\":\"match_end\",\"match\":2,\"tick\":1,\"outcome\":\"lost\",\"reason\":\"player_exhausted\"",
         "\"event\":\"ascended\",\"match\":3,\"tick\":1,\"trigger\":\"shortcut\"",
-        "\"event\":\"session_end\""
+        "\"event\":\"melee_windup\"", "\"swing\":1", "\"mode\":\"melee_windup\"", "\"melee_swing\":1",
+        "\"attacker\":\"rival\",\"target\":\"player\",\"kind\":\"melee\",\"clash\":false,\"combo\":1,\"source\":\"ai\",\"dash_cost\":0.0000",
+        "\"event\":\"melee_windup\"", "\"swing\":2",
+        "\"kind\":\"melee\",\"clash\":false,\"combo\":2,\"source\":\"ai\"", "\"event\":\"session_end\""
     };
     const char *cursor = data;
     for (unsigned i = 0; i < SDL_arraysize(checks); ++i) {
         cursor = strstr(cursor, checks[i]);
         if (!cursor) return SDL_SetError("Missing expected log fields: %s", checks[i]);
+        if (strstr(checks[i], "\"event\":\"hit\"")) {
+            float cost, requested, loss;
+            const char *values = strstr(cursor, "\"dash_cost\":"), *end = strchr(cursor, '\n');
+            if (!values || !end || values >= end ||
+                sscanf(values, "\"dash_cost\":%f,\"energy_requested\":%f,\"energy_loss\":%f", &cost, &requested, &loss) != 3 ||
+                cost != DASH_COST || requested <= loss || loss <= 0)
+                return SDL_SetError("Clash log must distinguish dash cost, damage requested and actual loss");
+        }
         cursor += strlen(checks[i]);
     }
     char dir[LOG_PATH_CAP];
@@ -1305,14 +1445,16 @@ static int feedback_smoke_test(Session *graze, Session *counter, Session *danger
     g->obstacles[2] = (Obstacle){.pos = rock, .radius = .60f};
     g->player.pos = (Vec2){rock.x - 1.45f, rock.y};
     g->boss.pos = (Vec2){rock.x - 3.55f, rock.y};
-    g->player.energy = 28;
+    g->player.energy = MIN_ACTIVE_ENERGY;
+    g->player.recovery_delay = AIM_TIME;
+    for (int i = 0; i < FOOD_COUNT; ++i) { g->food[i].ripe = false; g->food[i].respawn = 60; }
     g->boss_cooldown = 0;
     effects_reset(&counter->effects, g);
     game_begin(g);
     simulation_step(counter);
-    for (int i = 0; i < 64 && g->boss_mode == BOSS_AIM && g->boss_timer > BOSS_AIM_LOCK; ++i)
+    for (int i = 0; i < 64 && g->boss_mode == BOSS_AIM && g->boss_timer > game_aim_lock(g); ++i)
         simulation_step(counter);
-    if (g->boss_mode != BOSS_AIM || g->boss_timer > BOSS_AIM_LOCK || !game_charge_lethal(g))
+    if (g->boss_mode != BOSS_AIM || g->boss_timer > game_aim_lock(g) || !game_charge_lethal(g))
         return SDL_SetError("The locked charge did not register as dangerous");
     *danger = *counter;
     for (int i = 0; i < 85 && (g->boss_mode == BOSS_AIM || g->boss_mode == BOSS_DASH); ++i) {
@@ -1335,7 +1477,7 @@ static int king_smoke_test(Session *king, Session *combo, Session *victory)
     g->player.pos = (Vec2){-3, 0};
     g->boss.pos = (Vec2){2.8f, 1.9f};
     g->boss.stun = 60;
-    g->boss.energy = FULL_ENERGY;
+    g->boss.energy = game_max_energy(g->boss_weight);
     g->weight = GOAL_WEIGHT;
     begin_run(king);
     king->dash = true;
@@ -1378,6 +1520,7 @@ static int king_smoke_test(Session *king, Session *combo, Session *victory)
     g->player.pos = (Vec2){-.9f, 2.1f};
     g->boss.pos = (Vec2){.68f, 2.1f};
     g->boss.shove = (Vec2){0};
+    g->boss.energy = MIN_ACTIVE_ENERGY; /* Stage a finishing blow, independent of the full capacity. */
     victory->dash = true;
     for (int i = 0; i < 35 && g->phase == GAME_RUNNING; ++i) simulation_step(victory);
     if (g->phase != GAME_WON || g->end != END_RIVAL_EXHAUSTED || g->boss.energy != 0)
@@ -1403,7 +1546,7 @@ static int audio_smoke_test(void)
     if (!s.audio) return -1;
     reset_run(&s);
     const Impact test[] = {
-        {.kind = IMPACT_GRAZE}, {.kind = IMPACT_COMBO, .combo = 1}, {.kind = IMPACT_HIT},
+        {.kind = IMPACT_GRAZE}, {.kind = IMPACT_COMBO, .combo = 1}, {.kind = IMPACT_MELEE, .combo = 2}, {.kind = IMPACT_HIT},
         {.kind = IMPACT_DIVINE, .combo = 2}, {.kind = IMPACT_COUNTER}, {.kind = IMPACT_DIVINE, .combo = 3}
     };
     Uint32 previous = 0;
@@ -1431,6 +1574,100 @@ static int audio_smoke_test(void)
     return ok && smash < evolution && evolution < victory ? 0 : SDL_SetError("Missing or repeated impact and victory audio");
 }
 
+static bool menu_hud_test(SDL_Renderer *r, const Session *menu)
+{
+    /* Read UI alone: the title, start button and shortcut labels translate, but the arena stays clear. */
+    const int rows[] = {121, 879, 1038};
+    static Uint32 english[SDL_arraysize(rows)][FRAME_WIDTH], line[FRAME_WIDTH];
+    for (int pass = 0; pass < 2; ++pass) {
+        SDL_SetRenderDrawColor(r, 0, 0, 0, 255);
+        SDL_RenderClear(r);
+        ui_draw(r, &menu->game, &menu->view, false, pass ? SCENE_ZH : SCENE_EN);
+        SDL_Rect crop = {0, FRAME_HEIGHT / 2, FRAME_WIDTH, 1};
+        if (SDL_RenderReadPixels(r, &crop, SDL_PIXELFORMAT_ARGB8888, line, sizeof line) != 0) return false;
+        for (int x = 0; x < FRAME_WIDTH; ++x) if (line[x] != 0xff000000u) return false;
+        for (unsigned i = 0; i < SDL_arraysize(rows); ++i) {
+            crop.y = rows[i];
+            if (SDL_RenderReadPixels(r, &crop, SDL_PIXELFORMAT_ARGB8888, line, sizeof line) != 0) return false;
+            if (!pass) memcpy(english[i], line, sizeof line);
+            else if (memcmp(english[i], line, sizeof line) == 0) return false;
+        }
+    }
+    return true;
+}
+
+/* Isolate the changing action line from the stable shortcut label and the moving world. */
+static bool opening_hud_test(SDL_Renderer *r, Game base, SceneLanguage language, SceneInput input)
+{
+    static Uint32 pixels[780 * 30], ready[FRAME_WIDTH], dock[FRAME_WIDTH];
+    const SDL_Rect dock_line = {0, 1038, FRAME_WIDTH, 1}; /* Through the shortcut glyphs, logical y=692. */
+    const SDL_Rect row = {570, 192, 780, 30}; /* Logical x 380..900, y 128..148. */
+    const TraceResult expected[] = {TRY_OK, TRY_OUT_OF_RANGE, TRY_BLOCKED, TRY_STUNNED, TRY_COOLDOWN};
+    Uint32 hashes[SDL_arraysize(expected)];
+    SceneView view = {.input = input};
+    smoke_layout(&base);
+    base.player.stun = 0;
+    base.boss_mode = BOSS_RECOVER;
+    base.boss.counter_window = 1.3f;
+    base.boss.pos = (Vec2){0, 0};
+    for (unsigned i = 0; i < SDL_arraysize(expected); ++i) {
+        Game g = base;
+        g.player.pos = (Vec2){i == 1 ? 4 : 1.25f, 0};
+        if (i == 2) g.obstacles[0] = (Obstacle){.pos = {.6f, 0}, .radius = .55f};
+        if (i == 3) g.player.stun = .1f;
+        if (expected[i] == TRY_COOLDOWN) {
+            g.opening_hits = 1;
+            g.opening_tap_cooldown = OPENING_TAP_COOLDOWN;
+        }
+        if (game_follow_up_status(&g) != expected[i]) return false;
+        SDL_SetRenderDrawColor(r, 0, 0, 0, 255);
+        SDL_RenderClear(r);
+        ui_draw(r, &g, &view, false, language);
+        if (SDL_RenderReadPixels(r, &row, SDL_PIXELFORMAT_ARGB8888, pixels, row.w * sizeof *pixels) != 0) return false;
+        Uint32 hash = 2166136261u;
+        for (unsigned j = 0; j < SDL_arraysize(pixels); ++j) hash = (hash ^ pixels[j]) * 16777619u;
+        for (unsigned j = 0; j < i; ++j) if (hashes[j] == hash) return false;
+        hashes[i] = hash;
+        if (SDL_RenderReadPixels(r, &dock_line, SDL_PIXELFORMAT_ARGB8888, dock, sizeof dock) != 0) return false;
+        if (i == 0) memcpy(ready, dock, sizeof dock);
+        else if (memcmp(ready, dock, sizeof dock) != 0) return false;
+    }
+    base.boss.counter_window = 0;
+    SDL_SetRenderDrawColor(r, 0, 0, 0, 255);
+    SDL_RenderClear(r);
+    ui_draw(r, &base, &view, false, language);
+    return SDL_RenderReadPixels(r, &dock_line, SDL_PIXELFORMAT_ARGB8888, dock, sizeof dock) == 0 &&
+        memcmp(ready, dock, sizeof dock) == 0;
+}
+
+/* At 1920x1080 these crops cover only the right-aligned stamina numbers.
+ * Change current energy and then capacity separately on both cards. */
+static bool stamina_hud_test(SDL_Renderer *r, Game g, SceneLanguage language)
+{
+    enum { W = 180, H = 24 };
+    static Uint32 previous[2][W * H], pixels[W * H];
+    const SDL_Rect values[] = {{345, 138, W, H}, {1674, 138, W, H}};
+    const SceneView view = {0};
+    g.weight = START_WEIGHT;
+    g.boss_weight = BOSS_START_WEIGHT;
+    g.player.energy = game_max_energy(g.weight);
+    g.boss.energy = game_max_energy(g.boss_weight);
+    if (g.player.energy != 100 || g.boss.energy != 195) return false;
+    for (int frame = 0; frame < 3; ++frame) {
+        if (frame == 1) { --g.player.energy; --g.boss.energy; }
+        if (frame == 2) { ++g.weight; ++g.boss_weight; }
+        SDL_SetRenderDrawColor(r, 0, 0, 0, 255);
+        SDL_RenderClear(r);
+        ui_draw(r, &g, &view, false, language);
+        for (unsigned i = 0; i < SDL_arraysize(values); ++i) {
+            if (SDL_RenderReadPixels(r, &values[i], SDL_PIXELFORMAT_ARGB8888, pixels, W * sizeof *pixels) != 0 ||
+                (frame && memcmp(previous[i], pixels, sizeof pixels) == 0)) return false;
+            memcpy(previous[i], pixels, sizeof pixels);
+        }
+    }
+    return true;
+}
+
 static int draw_smoke_test(SDL_Renderer *r, SDL_Texture *target, SDL_Texture *ground, const char *capture,
     SceneLanguage language, const char *capture_mode, SceneInput input)
 {
@@ -1443,6 +1680,10 @@ static int draw_smoke_test(SDL_Renderer *r, SDL_Texture *target, SDL_Texture *gr
         !begin_frame(r, target)) return 1;
     Session menu = {.seed = 1};
     reset_run(&menu);
+    if (!menu_hud_test(r, &menu)) {
+        fprintf(stderr, "Menu title, start button or shortcuts did not translate, or the center was covered.\n");
+        return 1;
+    }
     scene_draw(r, ground, &menu.game, &menu.effects, &menu.view, false, SCENE_EN);
     scene_draw(r, ground, &menu.game, &menu.effects, &menu.view, false, SCENE_ZH);
     /* Sample the unobstructed middle arena (rather than the pulsing menu button). */
@@ -1507,7 +1748,42 @@ static int draw_smoke_test(SDL_Renderer *r, SDL_Texture *target, SDL_Texture *gr
         fprintf(stderr, "Impact audio smoke test: %s\n", SDL_GetError());
         return 1;
     }
-    const Session *feedback[] = {&graze, &impact, &danger, &counter, &king, &combo, &victory};
+    /* Keep pose, warning and render clock identical: the rival must still look
+     * angry near expiry during ordinary aiming, not only when pawing or pivoting. */
+    Session rage = danger;
+    rage.game.boss_rage_left = .25f;
+    rage.game.boss_enraged = true;
+    const SDL_FPoint foot = scene_project(danger.game.boss.pos, 0);
+    SDL_Rect face = {(int)((foot.x - 65) * width / VIEW_WIDTH), (int)((foot.y - 80) * height / VIEW_HEIGHT), 195, 120};
+    static Uint32 calm[195 * 120], angry[195 * 120];
+    scene_draw(r, ground, &danger.game, &danger.effects, &danger.view, false, SCENE_ZH);
+    if (SDL_RenderReadPixels(r, &face, SDL_PIXELFORMAT_ARGB8888, calm, face.w * sizeof(Uint32)) != 0) return 1;
+    scene_draw(r, ground, &rage.game, &rage.effects, &rage.view, false, SCENE_ZH);
+    if (SDL_RenderReadPixels(r, &face, SDL_PIXELFORMAT_ARGB8888, angry, face.w * sizeof(Uint32)) != 0 ||
+        memcmp(calm, angry, sizeof calm) == 0) {
+        fprintf(stderr, "Rage did not change the rival's appearance during a locked charge.\n");
+        return 1;
+    }
+    Session challenge = rage, pivot = rage;
+    challenge.game.boss_rage_left = BOSS_RAGE_TIME;
+    pivot.game.boss_rage_left = BOSS_RAGE_TIME * .5f;
+    challenge.game.boss_mode = BOSS_CHALLENGE;
+    challenge.game.boss_timer = BOSS_CHALLENGE_TIME * .6f;
+    pivot.game.boss_mode = BOSS_PIVOT;
+    pivot.game.boss_timer = BOSS_PIVOT_TIME * .55f;
+    pivot.game.boss_returning = true;
+    Session melee = danger, repeat;
+    melee.game.boss_mode = BOSS_MELEE_WINDUP;
+    melee.game.boss.face = (Vec2){.8f, .6f};
+    melee.game.boss_melee_swing = 1;
+    melee.game.boss_timer = BOSS_MELEE_WINDUP_TIME * .45f;
+    repeat = melee;
+    repeat.game.boss_melee_swing = 2;
+    repeat.game.boss_timer = BOSS_MELEE_REPEAT_TIME * .6f;
+    repeat.game.player.impact = (Impact){.kind = IMPACT_MELEE, .combo = 1, .time = .5f, .energy_loss = 4};
+    repeat.game.event = EVENT_HIT;
+    repeat.game.event_time = .5f;
+    const Session *feedback[] = {&graze, &impact, &danger, &counter, &king, &combo, &victory, &challenge, &pivot, &melee, &repeat};
     const SceneLanguage languages[] = {SCENE_EN, SCENE_ZH};
     sample = counter.game;
     sample.player.counter_window = sample.boss.counter_window;
@@ -1517,12 +1793,34 @@ static int draw_smoke_test(SDL_Renderer *r, SDL_Texture *target, SDL_Texture *gr
     sample.boss.impact = (Impact){0};
     Game low_open = counter.game;
     low_open.player.energy = UNSAFE_ENERGY - 1;
+    Game intent = challenge.game;
+    intent.boss_pending = 0;
+    intent.boss.impact.time = 0;
+    Game apple = low_open;
+    apple.boss.tree_opening = true;
+    apple.food[FOOD_COUNT] = (Food){.kind = APPLE, .ripe = true};
+    Game overtime = low_open;
+    overtime.time = OVERTIME_START;
+    overtime.boss.counter_window = 0;
     SceneView settled = victory.view;
     settled.victory_time = SCENE_VICTORY_TIME;
     for (unsigned i = 0; i < SDL_arraysize(languages); ++i) {
         for (unsigned j = 0; j < SDL_arraysize(feedback); ++j) {
             const Session *scene = feedback[j];
             scene_draw(r, ground, &scene->game, &scene->effects, &scene->view, false, languages[i]);
+        }
+        if (!stamina_hud_test(r, s.game, languages[i])) {
+            fprintf(stderr, "Stamina HUD did not reflect current energy and weight-based capacity on both cards.\n");
+            return 1;
+        }
+        if (!opening_hud_test(r, counter.game, languages[i], SCENE_KEYBOARD_MOUSE) ||
+            !opening_hud_test(r, counter.game, languages[i], SCENE_XBOX)) {
+            fprintf(stderr, "Opening HUD did not distinguish action states or keep the disabled counter shortcut in place.\n");
+            return 1;
+        }
+        for (int mode = BOSS_FORAGE; mode <= BOSS_MELEE_WINDUP; ++mode) {
+            intent.boss_mode = (BossMode)mode;
+            ui_draw(r, &intent, &challenge.view, false, languages[i]);
         }
         ui_draw(r, &victory.game, &settled, false, languages[i]);
         ui_draw(r, &sample, &counter.view, false, languages[i]);
@@ -1533,6 +1831,8 @@ static int draw_smoke_test(SDL_Renderer *r, SDL_Texture *target, SDL_Texture *gr
         ui_draw(r, &s.game, &s.view, true, languages[i]);
         ui_draw(r, &counter.game, &pad, false, languages[i]);
         ui_draw(r, &low_open, &pad, false, languages[i]);
+        ui_draw(r, &apple, &pad, false, languages[i]);
+        ui_draw(r, &overtime, &pad, false, languages[i]);
         ui_draw(r, &low_open, &counter.view, false, languages[i]);
         ui_draw(r, &king.game, &pad, false, languages[i]);
         ui_draw(r, &victory.game, &pad_result, false, languages[i]);
@@ -1540,6 +1840,9 @@ static int draw_smoke_test(SDL_Renderer *r, SDL_Texture *target, SDL_Texture *gr
     bool result_screen = strcmp(capture_mode, "result") == 0;
     const Session *shot = !capture || strcmp(capture_mode, "impact") == 0 ? &impact :
         strcmp(capture_mode, "graze") == 0 ? &graze : strcmp(capture_mode, "danger") == 0 ? &danger :
+        strcmp(capture_mode, "rage") == 0 ? &rage : strcmp(capture_mode, "challenge") == 0 ? &challenge :
+        strcmp(capture_mode, "pivot") == 0 ? &pivot : strcmp(capture_mode, "melee") == 0 ? &melee :
+        strcmp(capture_mode, "melee2") == 0 ? &repeat :
         strcmp(capture_mode, "counter") == 0 ? &counter : strcmp(capture_mode, "menu") == 0 ? &menu :
         strcmp(capture_mode, "intro") == 0 ? &intro : strcmp(capture_mode, "king") == 0 ? &king :
         strcmp(capture_mode, "combo") == 0 ? &combo : result_screen || strcmp(capture_mode, "victory") == 0 ? &victory : &s;

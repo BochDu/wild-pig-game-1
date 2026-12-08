@@ -43,6 +43,10 @@ endif()
 pig_target(pig)
 
 if(BUILD_TESTING)
+    # Manual paired-seed simulation; keep the larger sample out of fast CTest runs.
+    add_executable(pig_balance_sim tests/balance_sim.c)
+    target_link_libraries(pig_balance_sim PRIVATE pig_game)
+    pig_target(pig_balance_sim)
     add_executable(pig_game_tests tests/game_test.c)
     target_link_libraries(pig_game_tests PRIVATE pig_game)
     pig_target(pig_game_tests)

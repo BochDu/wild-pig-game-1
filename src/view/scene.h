@@ -17,6 +17,7 @@ typedef enum { SCENE_KEYBOARD_MOUSE, SCENE_XBOX } SceneInput;
 typedef struct {
     float time, intro_remaining, victory_time;
     SceneInput input;
+    unsigned pause_rule;
 } SceneView;
 
 SDL_FPoint scene_project(Vec2 ground, float height);
