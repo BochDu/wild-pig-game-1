@@ -893,7 +893,7 @@ int main(int argc, char **argv)
         window_width = SDL_max(320, SDL_min(display.w - 32, (display.h - 70) * 16 / 9));
         window_height = window_width * 9 / 16;
     }
-    SDL_Window *window = SDL_CreateWindow("野猪抢饭 / Wild Boar", SDL_WINDOWPOS_CENTERED,
+    SDL_Window *window = SDL_CreateWindow("野猪冲撞 / BOAR RAM", SDL_WINDOWPOS_CENTERED,
         SDL_WINDOWPOS_CENTERED, window_width, window_height, headless ? SDL_WINDOW_HIDDEN :
         SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
     SDL_StopTextInput();

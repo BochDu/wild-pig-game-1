@@ -421,7 +421,7 @@ static void menu(SDL_Renderer *r, const SceneView *view, float exit, SceneLangua
     int top = 16 - (int)lroundf(165 * exit), bottom = 584 + (int)lroundf(150 * exit);
     card(r, 380, top, 520, 132, gold);
     centered(r, 640, top + 14, tr(l,"老树林 / 一场逆袭","THE OLD GROVE / ONE ARENA"), 2, gold);
-    centered(r, 640, top + 43, tr(l,"野猪抢饭","WILD BOAR"), 7, white);
+    centered(r, 640, top + 43, tr(l,"野猪冲撞","BOAR RAM"), 7, white);
     rect(r, 507, top + 119, 266, 2, edge);
 
     card(r, 212, bottom, 856, 80, gold);
