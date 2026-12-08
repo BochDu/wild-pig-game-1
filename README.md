@@ -29,18 +29,49 @@
 
 ## 构建与运行
 
-需要 CMake 3.16+ 和支持 C11 的编译器。SDL2 由仓库子模块提供，不需要手动安装 SDL2 或复制素材。
+### 1. 安装依赖
+
+需要 Git、CMake 3.16+ 和 C/C++ 工具链（游戏使用 C11）。仓库不内置工具链安装包。
+
+- **Windows**：安装 [Git for Windows](https://git-scm.com/install/windows) 和 [CMake](https://cmake.org/download/)（建议选新版并加入 `PATH`），再任选一种编译器：
+  - [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)：勾选「使用 C++ 的桌面开发」（含 MSVC 和 Windows SDK），不需要安装完整的 Visual Studio。
+  - [WinLibs（MinGW-w64 GCC）](https://winlibs.com/#download-release)：解压后把 `mingw64\bin` 加入 `PATH`，在新终端确认 `gcc` 和 `mingw32-make` 可用。
+- **Ubuntu / Debian**（X11 或 XWayland 桌面）：安装 GCC、Make 和基本窗口开发包。其他图形后端见 [SDL2 Linux 构建说明](https://wiki.libsdl.org/SDL2/README-linux#build-dependencies)；在 WSL 中打开游戏窗口需要 [WSLg](https://learn.microsoft.com/zh-cn/windows/wsl/tutorials/gui-apps) 等可用的图形环境。
 
 ```sh
-git submodule update --init --recursive
-cmake -S . -B build/game -DCMAKE_BUILD_TYPE=Release
-cmake --build build/game --config Release
-ctest --test-dir build/game -C Release --output-on-failure
+sudo apt update
+sudo apt install git cmake build-essential pkg-config libx11-dev libxext-dev
 ```
 
-Windows 使用单配置生成器时，直接打开 `build/game/pig.exe`。Visual Studio 等多配置生成器打开 `build/game/Release/pig.exe`。Linux 运行 `./build/game/pig`。也可使用根目录的 `auto_run.bat`（Windows）或 `bash auto_run.sh`（Linux）。
+### 2. 浅克隆仓库
 
-使用 `build/game/pig.exe --benchmark`（Linux 下为 `./build/game/pig --benchmark`）测量固定 1080p 菜单场景的渲染帧耗时。它不等待垂直同步或窗口呈现，包含单像素同步回读；比较时应使用相同机器、渲染后端和 Release 构建。实际游戏帧率还取决于场景、模拟、窗口呈现及显示器刷新率。
+[SDL2](https://github.com/libsdl-org/SDL/tree/release-2.30.x) 由仓库锁定版本，随 `3rd/SDL` 子模块下载并参与构建，不用另装 SDL2、复制 DLL 或下载游戏素材。推荐同时浅克隆主仓库和子模块，避免拉取旧安装包和完整历史：
+
+```sh
+git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/BochDu/wild-pig-game-1.git
+cd wild-pig-game-1
+```
+
+如果已经克隆但提示 `SDL is missing`，在项目目录运行 `git submodule update --init --recursive --depth 1`。不要用 GitHub 的 `Download ZIP` 代替克隆，ZIP 不包含子模块源码。
+
+### 3. 启动游戏
+
+在项目目录运行对应脚本，脚本会构建并启动 Release 版本：
+
+- **Windows（PowerShell）**：`.\auto_run.bat`。如果选的是 WinLibs，首次构建前先在同一个终端运行 `$env:CMAKE_GENERATOR = 'MinGW Makefiles'`。
+- **Linux / WSL**：`bash auto_run.sh`。
+
+### 手动构建和测试（可选）
+
+```sh
+cmake -S . -B build/game -DCMAKE_BUILD_TYPE=Release
+cmake --build build/game --config Release
+cmake -E chdir build/game ctest -C Release --output-on-failure
+```
+
+Windows 使用单配置生成器时，直接打开 `build/game/pig.exe`；使用 Visual Studio 等多配置生成器时，打开 `build/game/Release/pig.exe`。Linux 运行 `./build/game/pig`。
+
+给可执行文件加 `--benchmark` 参数（例如 `./build/game/pig --benchmark`），可测量固定 1080p 菜单场景的渲染帧耗时。它不等待垂直同步或窗口呈现，包含单像素同步回读；比较时应使用相同机器、渲染后端和 Release 构建。实际游戏帧率还取决于场景、模拟、窗口呈现及显示器刷新率。
 
 ## 代码结构
 
