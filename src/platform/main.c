@@ -648,8 +648,11 @@ static void handle_event(Session *s, const SDL_Event *event)
     }
     if (scan == SDL_SCANCODE_ESCAPE || key == SDLK_ESCAPE) {
         set_prompt(s, INPUT_KEYBOARD);
-        if (s->game.phase == GAME_RUNNING) set_paused(s, !s->paused, INPUT_KEYBOARD);
-        else s->quit = true;
+        if (s->game.phase != GAME_RUNNING) s->quit = true;
+        else if (s->paused) {
+            log_action(s, "return_to_menu", INPUT_KEYBOARD, "applied");
+            next_menu(s);
+        } else set_paused(s, true, INPUT_KEYBOARD);
         return;
     }
     if (scan == SDL_SCANCODE_R || key == SDLK_r) {
@@ -974,7 +977,17 @@ static bool pause_rule_input_test(void)
         set_paused(&s, false, INPUT_XBOX);
         previous = rule;
     }
-    return true;
+    SDL_Event esc = {.key = {.type = SDL_KEYDOWN, .keysym = {.sym = SDLK_ESCAPE}}};
+    SDL_Event enter = {.key = {.type = SDL_KEYDOWN, .keysym = {.sym = SDLK_RETURN}}};
+    handle_event(&s, &esc);
+    if (!s.paused || s.quit) return false;
+    handle_event(&s, &enter);
+    if (s.paused || s.game.phase != GAME_RUNNING) return false;
+    handle_event(&s, &esc);
+    handle_event(&s, &esc);
+    if (s.paused || s.quit || s.game.phase != GAME_READY) return false;
+    handle_event(&s, &esc);
+    return s.quit;
 }
 
 static bool input_smoke_test(void)
@@ -1980,7 +1993,7 @@ int main(int argc, char **argv)
     }
     SDL_Window *window = SDL_CreateWindow("野猪冲撞 / BOAR RAM", SDL_WINDOWPOS_CENTERED,
         SDL_WINDOWPOS_CENTERED, window_width, window_height, headless ? SDL_WINDOW_HIDDEN :
-        SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
+        SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_ALLOW_HIGHDPI);
     if (window && !headless)
         SDL_SetWindowMinimumSize(window, SDL_min(640, window_width), SDL_min(360, window_height));
     SDL_StopTextInput();

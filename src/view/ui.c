@@ -185,7 +185,7 @@ typedef struct {
     const char *move, *dash, *combo, *pause, *restart, *language, *confirm, *resume;
 } Keymap;
 
-static const Keymap keyboard = {"WASD / ARROWS", "SPACE", "ENTER", "ESC", "R", "F2", "ENTER", "ENTER / ESC"};
+static const Keymap keyboard = {"WASD / ARROWS", "SPACE", "ENTER", "ESC", "R", "F2", "ENTER", "ENTER"};
 static const Keymap xbox = {"L STICK / D-PAD", "A", "X", "START", "BACK", "Y", "A", "A / START"};
 
 static SDL_Color impact_text(char *buf, size_t size, const Impact *impact, SceneLanguage l)
@@ -495,6 +495,9 @@ static void shortcut_bar(SDL_Renderer *r, const Game *g, bool paused, bool celeb
     if (g->phase == GAME_READY) {
         items[count++] = (Shortcut){keys->confirm, tr(l,"开始","START"), false};
         items[count++] = (Shortcut){keys->language, tr(l,"ENGLISH","中文"), false};
+        if (!is_xbox) items[count++] = (Shortcut){"ESC", tr(l,"退出","QUIT"), false};
+    } else if (g->phase == GAME_RUNNING && paused && !is_xbox) {
+        items[count++] = (Shortcut){"ESC", tr(l,"返回主界面","BACK TO MENU"), false};
     } else if (g->phase == GAME_RUNNING && !paused) {
         const char *combo = g->ascended ? tr(l,"近身连击","COMBO") : tr(l,"破绽反击","COUNTERSTRIKE");
         items[count++] = (Shortcut){keys->move, tr(l,"移动","MOVE"), false};
