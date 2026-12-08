@@ -1366,17 +1366,20 @@ static bool fit_smoke_test(void)
     return true;
 }
 
-static void present_frame(SDL_Renderer *r, SDL_Texture *frame)
+static bool present_frame(SDL_Renderer *r, SDL_Texture *frame)
 {
-    SDL_SetRenderTarget(r, NULL);
-    SDL_RenderSetScale(r, 1, 1);
+    if (SDL_SetRenderTarget(r, NULL) != 0 || SDL_RenderSetScale(r, 1, 1) != 0) return false;
     int w, h;
-    if (SDL_GetRendererOutputSize(r, &w, &h) != 0 || w < 1 || h < 1) return;
+    if (SDL_GetRendererOutputSize(r, &w, &h) != 0 || w < 1 || h < 1) return false;
     SDL_Rect fit = fit_frame(w, h);
-    SDL_SetRenderDrawColor(r, 8, 17, 18, 255);
-    SDL_RenderClear(r);
-    SDL_RenderCopy(r, frame, NULL, &fit);
+    /* The opaque frame replaces every pixel unless letterboxing is needed. */
+    if (fit.w != w || fit.h != h) {
+        SDL_SetRenderDrawColor(r, 8, 17, 18, 255);
+        SDL_RenderClear(r);
+    }
+    if (SDL_RenderCopy(r, frame, NULL, &fit) != 0) return false;
     SDL_RenderPresent(r);
+    return true;
 }
 
 static int motion_smoke_test(Session *impact)
@@ -1886,30 +1889,68 @@ static int draw_smoke_test(SDL_Renderer *r, SDL_Texture *target, SDL_Texture *gr
     return result != 0;
 }
 
-static int render_benchmark(SDL_Renderer *r, SDL_Texture *frame, SDL_Texture *ground)
+static int compare_ticks(const void *a, const void *b)
 {
-    enum { WARMUP = 12, SAMPLES = 120 };
+    Uint64 x = *(const Uint64 *)a, y = *(const Uint64 *)b;
+    return (x > y) - (x < y);
+}
+
+static int render_benchmark(SDL_Renderer *r, SDL_Texture *frame, SDL_Texture *ground, bool playing, bool present)
+{
+    enum { WARMUP = 12, PRESENT_SAMPLES = 600 };
+    const int samples = present ? PRESENT_SAMPLES : 120;
+    Uint64 ticks[PRESENT_SAMPLES], total = 0;
+    const double ms = 1000.0 / SDL_GetPerformanceFrequency();
+    int late = 0;
     Session s = {.seed = 1, .language = SCENE_ZH};
     reset_run(&s);
     s.view.time = 1.25f;
+    if (playing) begin_run(&s);
     if (!begin_frame(r, frame)) return 1;
     SDL_Rect pixel = {FRAME_WIDTH / 2, FRAME_HEIGHT / 2, 1, 1};
     Uint32 sample;
-    Uint64 start = 0;
-    for (int i = 0; i < WARMUP + SAMPLES; ++i) {
-        if (i == WARMUP) start = SDL_GetPerformanceCounter();
+    for (int i = 0; i < WARMUP + samples; ++i) {
+        Uint64 start = SDL_GetPerformanceCounter();
+        if (present) {
+            SDL_Event e;
+            while (SDL_PollEvent(&e)) if (e.type == SDL_QUIT ||
+                (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_CLOSE)) return 1;
+            /* Reproducible movement and occasional dashes, not an idle snapshot. */
+            const int leg = (i / 45) % 4;
+            s.stick_x = (leg == 0) - (leg == 2);
+            s.stick_y = (leg == 1) - (leg == 3);
+            s.dash = i % 180 == 30;
+            if (!begin_frame(r, frame)) return 1;
+        }
+        if (playing) {
+            const int steps = present ? GAME_HZ / 60 : 1;
+            view_step(&s, steps * GAME_STEP);
+            for (int j = 0; j < steps; ++j) simulation_step(&s);
+        }
         scene_draw(r, ground, &s.game, &s.effects, &s.view, false, s.language);
-        /* Flush submitted work without a vsync wait or a full-frame transfer. */
-        if (SDL_RenderReadPixels(r, &pixel, SDL_PIXELFORMAT_ARGB8888, &sample, sizeof sample) != 0) {
+        if (present) {
+            if (!present_frame(r, frame)) return 1;
+        } else if (SDL_RenderReadPixels(r, &pixel, SDL_PIXELFORMAT_ARGB8888, &sample, sizeof sample) != 0) {
             fprintf(stderr, "Benchmark readback: %s\n", SDL_GetError());
             return 1;
         }
+        if (i >= WARMUP) {
+            Uint64 dt = SDL_GetPerformanceCounter() - start;
+            ticks[i - WARMUP] = dt;
+            total += dt;
+            if (dt * ms > 1000.0 / 60) ++late;
+        }
     }
-    double elapsed = (double)(SDL_GetPerformanceCounter() - start) / SDL_GetPerformanceFrequency();
     SDL_RendererInfo info;
-    if (SDL_GetRendererInfo(r, &info) != 0) return 1;
-    printf("Benchmark: %dx%d, %s, menu seed %u time %.2f, %d frames, %.3f ms/frame\n",
-        FRAME_WIDTH, FRAME_HEIGHT, info.name, (unsigned)s.seed, s.view.time, SAMPLES, elapsed * 1000 / SAMPLES);
+    int w, h;
+    if (SDL_GetRendererInfo(r, &info) != 0 || SDL_GetRendererOutputSize(r, &w, &h) != 0) return 1;
+    qsort(ticks, samples, sizeof ticks[0], compare_ticks);
+    double mean = total * ms / samples;
+    printf("Benchmark: %dx%d, %s, %s seed %u, %d frames: %.3f ms/frame (%.1f FPS), "
+        "p95 %.3f ms, p99 %.3f ms, over 16.67 ms: %d/%d\n", w, h, info.name,
+        present ? ((info.flags & SDL_RENDERER_PRESENTVSYNC) ? "present-vsync" : "present") : playing ? "play" : "menu",
+        (unsigned)s.seed, samples, mean, 1000 / mean,
+        ticks[(samples * 95 + 99) / 100 - 1] * ms, ticks[(samples * 99 + 99) / 100 - 1] * ms, late, samples);
     return 0;
 }
 
@@ -1964,11 +2005,15 @@ int main(int argc, char **argv)
     bool input_smoke = argc > 1 && strcmp(argv[1], "--input-test") == 0;
     bool log_smoke = argc > 1 && strcmp(argv[1], "--log-test") == 0;
     bool benchmark = argc > 1 && strcmp(argv[1], "--benchmark") == 0;
+    bool present_bench = benchmark && argc > 2 && strcmp(argv[2], "present") == 0;
     bool headless = smoke || benchmark;
     SceneLanguage capture_language = argc > 3 && strcmp(argv[3], "en") == 0 ? SCENE_EN : SCENE_ZH;
     SDL_SetMainReady();
 #ifdef SDL_HINT_WINDOWS_DPI_SCALING
-    SDL_SetHint(SDL_HINT_WINDOWS_DPI_SCALING, "1");
+    SDL_SetHint(SDL_HINT_WINDOWS_DPI_SCALING, present_bench ? "0" : "1");
+#ifdef SDL_HINT_WINDOWS_DPI_AWARENESS
+    if (present_bench) SDL_SetHint(SDL_HINT_WINDOWS_DPI_AWARENESS, "permonitorv2");
+#endif
 #endif
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER) != 0) {
         if (!(SDL_WasInit(SDL_INIT_VIDEO) & SDL_INIT_VIDEO)) {
@@ -1992,7 +2037,7 @@ int main(int argc, char **argv)
         window_height = SDL_min(FRAME_HEIGHT, usable.h);
     }
     SDL_Window *window = SDL_CreateWindow("野猪冲撞 / BOAR RAM", SDL_WINDOWPOS_CENTERED,
-        SDL_WINDOWPOS_CENTERED, window_width, window_height, headless ? SDL_WINDOW_HIDDEN :
+        SDL_WINDOWPOS_CENTERED, window_width, window_height, present_bench ? SDL_WINDOW_BORDERLESS : headless ? SDL_WINDOW_HIDDEN :
         SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_ALLOW_HIGHDPI);
     if (window && !headless)
         SDL_SetWindowMinimumSize(window, SDL_min(640, window_width), SDL_min(360, window_height));
@@ -2001,9 +2046,12 @@ int main(int argc, char **argv)
     bool vsync = false;
     if (window) {
         Uint32 flags = SDL_RENDERER_ACCELERATED | SDL_RENDERER_TARGETTEXTURE;
-        if (!headless) flags |= SDL_RENDERER_PRESENTVSYNC;
+        if (!headless || (present_bench && argc > 3 && strcmp(argv[3], "vsync") == 0))
+            flags |= SDL_RENDERER_PRESENTVSYNC;
         renderer = SDL_CreateRenderer(window, -1, flags);
         vsync = renderer && !headless;
+        if (!renderer && !headless)
+            renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_TARGETTEXTURE);
     }
     if (window && !renderer) renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
     SDL_Texture *frame = renderer ? SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
@@ -2020,7 +2068,8 @@ int main(int argc, char **argv)
         SceneInput capture_input = argc > 5 && strcmp(argv[5], "xbox") == 0 ? SCENE_XBOX : SCENE_KEYBOARD_MOUSE;
         result = draw_smoke_test(renderer, frame, ground, argc > 2 ? argv[2] : NULL,
             capture_language, capture_mode, capture_input);
-    } else if (benchmark) result = render_benchmark(renderer, frame, ground);
+    } else if (benchmark) result = render_benchmark(renderer, frame, ground,
+        present_bench || (argc > 2 && strcmp(argv[2], "play") == 0), present_bench);
     else result = play(renderer, frame, ground, vsync);
     if (ground) SDL_DestroyTexture(ground);
     if (frame) SDL_DestroyTexture(frame);

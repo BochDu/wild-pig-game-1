@@ -164,11 +164,17 @@ static void oval(GeometryBatch *batch,float x,float y,float a,float b,float angl
     }
 }
 
+static void leaf_axes(GeometryBatch *batch,Point p,Point axis,Point cross,SDL_Color light,SDL_Color shade)
+{
+    Point vertices[]={{p.x-axis.x,p.y-axis.y},{p.x-cross.x,p.y+cross.y},
+        {p.x+axis.x,p.y+axis.y},{p.x+cross.x,p.y-cross.y}};
+    batch_poly(batch,vertices,(SDL_Color[]){shade,light,shade,light},4);
+}
+
 static void leaf(GeometryBatch *batch, Point p, float size, float angle, SDL_Color light, SDL_Color shade)
 {
     float dx=cosf(angle)*size,dy=sinf(angle)*size;
-    Point vertices[]={{p.x-dx,p.y-dy},{p.x-dy*.43f,p.y+dx*.43f},{p.x+dx,p.y+dy},{p.x+dy*.43f,p.y-dx*.43f}};
-    batch_poly(batch,vertices,(SDL_Color[]){shade,light,shade,light},4);
+    leaf_axes(batch,p,(Point){dx,dy},(Point){dy*.43f,dx*.43f},light,shade);
 }
 
 static void sparkle(GeometryBatch *batch,Point p,float size,SDL_Color c)
@@ -284,6 +290,7 @@ static void floor_draw(GeometryBatch *batch)
         else batch_line(batch,p,(Point){p.x+.5f+s*3.6f,p.y+s-.2f},i%2==0?RGBA(50,47,33,65):RGBA(218,185,122,68));
     }
     batch_flush(batch);
+    border_draw(r);
 }
 
 SDL_Texture *scene_create_ground(SDL_Renderer *r)
@@ -303,6 +310,50 @@ SDL_Texture *scene_create_ground(SDL_Renderer *r)
     return ground;
 }
 
+static const Point crown_centers[]={{-29,-91},{25,-91},{-9,-118},{27,-112},{-36,-112},{5,-139},{-20,-131}};
+
+typedef struct { Point offset,axis,cross; } TreeLeaf;
+typedef struct {
+    Point center,radii;
+    SDL_Color middle,rim;
+    TreeLeaf leaves[11];
+} TreeCrown;
+typedef struct {
+    unsigned seed;
+    float size,wind_phase;
+    TreeCrown crowns[SDL_arraysize(crown_centers)];
+} TreeShape;
+
+/* All offsets are relative: a repositioned tree reuses the same shape. No
+   renderer, screen position or animation state survives in these entries. */
+static const TreeShape *tree_shape(unsigned seed,float s)
+{
+    static TreeShape cache[16]; /* 11 scenery trees plus at most 4 obstacles. */
+    static unsigned used,next;
+    for (unsigned i=0;i<used;++i)
+        if (cache[i].seed==seed && cache[i].size==s) return &cache[i];
+    TreeShape *shape=&cache[next];
+    next=(next+1)%SDL_arraysize(cache);
+    if (used<SDL_arraysize(cache)) ++used;
+    shape->seed=seed; shape->size=s; shape->wind_phase=noise(seed)*TAU;
+    for (unsigned i=0;i<SDL_arraysize(shape->crowns);++i) {
+        TreeCrown *c=&shape->crowns[i];
+        c->center=(Point){crown_centers[i].x*s,crown_centers[i].y*s};
+        c->radii=(Point){(31+noise(seed+i)*15)*s,(22+noise(seed+i+70)*10)*s};
+        c->middle=mix(RGB(62,99,66),RGB(153,163,81),i*.119f);
+        c->rim=mix(RGB(27,54,47),RGB(66,105,64),i*.142f);
+        for (unsigned j=0;j<SDL_arraysize(c->leaves);++j) {
+            TreeLeaf *l=&c->leaves[j];
+            unsigned k=seed+101*i+7*j;
+            float size=(3+noise(k+2)*5)*s,angle=noise(k+3)*TAU;
+            l->offset=(Point){(noise(k)-.5f)*45*s,(noise(k+1)-.5f)*25*s};
+            l->axis=(Point){cosf(angle)*size,sinf(angle)*size};
+            l->cross=(Point){l->axis.y*.43f,l->axis.x*.43f};
+        }
+    }
+    return shape;
+}
+
 static void tree(GeometryBatch *batch,Point p,float s,unsigned seed,float time)
 {
     float x=p.x,y=p.y;
@@ -317,18 +368,18 @@ static void tree(GeometryBatch *batch,Point p,float s,unsigned seed,float time)
         float f=noise(seed+8*i+3), h=8+noise(seed+8*i+5)*50;
         line(batch->renderer,(Point){x+(f-.65f)*15*s,y-5*s},(Point){x+(f-.6f)*12*s,y-h*s},RGBA(32,29,29,105));
     }
-    static const Point crown[]={{-29,-91},{25,-91},{-9,-118},{27,-112},{-36,-112},{5,-139},{-20,-131}};
-    float wind=time*1.6f+noise(seed)*TAU;
-    for (unsigned i=0;i<SDL_arraysize(crown);++i) {
+    const TreeShape *shape=tree_shape(seed,s);
+    float wind=time*1.6f+shape->wind_phase;
+    for (unsigned i=0;i<SDL_arraysize(shape->crowns);++i) {
+        const TreeCrown *c=&shape->crowns[i];
         /* Wind moves the canopy but leaves the tree base and collision point fixed. */
-        float sway=sinf(wind+crown[i].y*.013f)*(2.3f+i*.16f)*s;
-        float xx=x+crown[i].x*s+sway, yy=y+crown[i].y*s;
-        oval(batch,xx,yy,(31+noise(seed+i)*15)*s,(22+noise(seed+i+70)*10)*s,-.11f,
-            mix(RGB(62,99,66),RGB(153,163,81),i*.119f),mix(RGB(27,54,47),RGB(66,105,64),i*.142f));
-        for (unsigned j=0;j<11;++j) {
-            unsigned k=seed+101*i+7*j;
-            Point q={xx+(noise(k)-.5f)*45*s,yy+(noise(k+1)-.5f)*25*s};
-            leaf(batch,q,(3+noise(k+2)*5)*s,noise(k+3)*TAU,RGBA(193,189,99,103),RGBA(81,114,63,66));
+        float sway=sinf(wind+crown_centers[i].y*.013f)*(2.3f+i*.16f)*s;
+        float xx=x+c->center.x+sway, yy=y+c->center.y;
+        oval(batch,xx,yy,c->radii.x,c->radii.y,-.11f,c->middle,c->rim);
+        for (unsigned j=0;j<SDL_arraysize(c->leaves);++j) {
+            const TreeLeaf *l=&c->leaves[j];
+            Point q={xx+l->offset.x,yy+l->offset.y};
+            leaf_axes(batch,q,l->axis,l->cross,RGBA(193,189,99,103),RGBA(81,114,63,66));
         }
     }
     grass(batch,(Point){x-20*s,y+4*s},s*.58f,seed,RGB(102,133,62));
@@ -897,7 +948,6 @@ void scene_draw(SDL_Renderer *r,SDL_Texture *ground,const Game *g,const SceneEff
         SDL_Rect full={0,0,VIEW_WIDTH,VIEW_HEIGHT};
         SDL_RenderCopy(r,ground,NULL,&full);
     } else floor_draw(batch);
-    border_draw(r);
     float victory=g->phase==GAME_WON && g->end==END_RIVAL_EXHAUSTED?view->victory_time:-1;
     /* Ground effects go below depth-sorted scenery and boars. */
     for (int i=0;i<OBSTACLE_COUNT;++i) if (g->obstacles[i].broken)

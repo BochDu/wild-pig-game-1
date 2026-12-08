@@ -98,10 +98,9 @@ static int glyph_compare(const void *key, const void *entry)
     return wanted < found ? -1 : wanted > found;
 }
 
-static SDL_Rect pixel_rect(float sx, float sy, float x0, float y0, float x1, float y1)
+static SDL_Rect pixel_rect(int left, int top, int right, int bottom)
 {
-    int left = (int)lroundf(x0 * sx), top = (int)lroundf(y0 * sy);
-    return (SDL_Rect){left, top, (int)lroundf(x1 * sx) - left, (int)lroundf(y1 * sy) - top};
+    return (SDL_Rect){left, top, right - left, bottom - top};
 }
 
 static void text(SDL_Renderer *r, int x, int y, const char *s, int scale, SDL_Color c)
@@ -110,41 +109,62 @@ static void text(SDL_Renderer *r, int x, int y, const char *s, int scale, SDL_Co
     SDL_RenderGetScale(r, &sx, &sy);
     SDL_RenderSetScale(r, 1, 1);
     SDL_SetRenderDrawColor(r, c.r, c.g, c.b, c.a);
+    SDL_Rect pixels[1024];
+    int count = 0, ascii_y[8], cjk_y[17];
+    bool have_ascii_y = false, have_cjk_y = false;
+    const float cell = scale * .5f;
     while (*s) {
         Uint32 code = next_utf8(&s);
-        SDL_Rect pixels[128];
-        int count = 0;
+        /* Reserve one entire glyph: 5x7 pixels, or at most eight runs per CJK row. */
+        if (count + (code < 128 ? 35 : 128) > (int)SDL_arraysize(pixels)) {
+            SDL_RenderFillRects(r, pixels, count);
+            count = 0;
+        }
         if (code < 128) {
-            for (int row = 0; row < 7; ++row) {
-                Uint8 bits = row_bits(code, row);
-                for (int col = 0; col < 5; ++col) {
-                    if (bits & (16 >> col)) pixels[count++] = pixel_rect(sx, sy,
-                        x + col * scale, y + row * scale, x + (col + 1) * scale, y + (row + 1) * scale);
+            if (code != ' ') {
+                int xs[6];
+                for (int col = 0; col <= 5; ++col) xs[col] = (int)lroundf((x + col * scale) * sx);
+                if (!have_ascii_y) {
+                    for (int row = 0; row <= 7; ++row) ascii_y[row] = (int)lroundf((y + row * scale) * sy);
+                    have_ascii_y = true;
+                }
+                for (int row = 0; row < 7; ++row) {
+                    Uint8 bits = row_bits(code, row);
+                    for (int col = 0; col < 5; ++col) {
+                        if (bits & (16 >> col)) pixels[count++] = pixel_rect(xs[col], ascii_y[row], xs[col + 1], ascii_y[row + 1]);
+                    }
                 }
             }
         } else {
             const CjkGlyph *glyph = bsearch(&code, cjk_glyphs, SDL_arraysize(cjk_glyphs), sizeof *glyph, glyph_compare);
             if (!glyph) {
                 missing_glyph = true;
-                SDL_Rect box = pixel_rect(sx, sy, x + scale, y, x + 7 * scale, y + 7 * scale);
+                if (count) SDL_RenderFillRects(r, pixels, count);
+                count = 0;
+                SDL_Rect box = pixel_rect((int)lroundf((x + scale) * sx), (int)lroundf(y * sy),
+                    (int)lroundf((x + 7 * scale) * sx), (int)lroundf((y + 7 * scale) * sy));
                 SDL_RenderDrawRect(r, &box);
             } else {
+                int xs[17];
+                for (int col = 0; col <= 16; ++col) xs[col] = (int)lroundf((x + col * cell) * sx);
+                if (!have_cjk_y) {
+                    for (int row = 0; row <= 16; ++row) cjk_y[row] = (int)lroundf((y + (row - 1) * cell) * sy);
+                    have_cjk_y = true;
+                }
                 for (int row = 0; row < 16; ++row) {
                     Uint16 bits = glyph->rows[row];
                     for (int col = 0; col < 16;) {
                         int start = col++;
                         if (!(bits & (0x8000u >> start))) continue;
                         while (col < 16 && (bits & (0x8000u >> col))) ++col;
-                        float cell = scale * .5f;
-                        pixels[count++] = pixel_rect(sx, sy, x + start * cell, y + (row - 1) * cell,
-                            x + col * cell, y + row * cell);
+                        pixels[count++] = pixel_rect(xs[start], cjk_y[row], xs[col], cjk_y[row + 1]);
                     }
                 }
             }
         }
-        if (count > 0) SDL_RenderFillRects(r, pixels, count);
         x += advance(code, scale);
     }
+    if (count) SDL_RenderFillRects(r, pixels, count);
     SDL_RenderSetScale(r, sx, sy);
 }
 

@@ -1,7 +1,10 @@
 #include "boar.h"
 
+#include <float.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 #define PI 3.14159265359f
 #define RGB(r,g,b) ((SDL_Color){r,g,b,255})
@@ -9,7 +12,12 @@
 
 enum { MIN_DETAIL=8, MAX_DETAIL=24, MAX_RINGS=MAX_DETAIL/2 };
 typedef struct { float x, y, z; } V3;
-typedef struct { SDL_Vertex vertex; float depth, facing; } MeshPoint;
+typedef struct {
+    V3 p, normal;
+    float facing, depth;
+    SDL_Vertex vertex;
+    bool projected;
+} MeshPoint;
 typedef struct { SDL_Vertex vertex[3]; float depth; } Triangle;
 typedef struct {
     Triangle triangles[TRI_CAP];
@@ -59,15 +67,25 @@ static V3 oriented(const Mesh *m, V3 v)
     return (V3){v.x*m->forward.x-v.y*m->forward.y, v.x*m->forward.y+v.y*m->forward.x, v.z};
 }
 
-static MeshPoint project_point(const Mesh *m, V3 p, V3 n, Material mat)
+static void prepare_point(const Mesh *m, MeshPoint *v, V3 p, V3 n)
 {
-    n = oriented(m, unit(n));
+    v->p = p;
+    v->normal = oriented(m, unit(n));
+    v->facing = dot(v->normal,(V3){0,.73f,.68f});
+    v->projected = false;
+}
+
+/* A culled triangle needs only its three facing values. Project and shade
+ * a vertex once, when a surviving triangle actually references it. */
+static void project_point(const Mesh *m, MeshPoint *v, Material mat)
+{
+    if (v->projected) return;
+    V3 p = v->p, n = v->normal;
     /* Centre the full footprint (snout to tail) on the collision circle. */
     V3 w = mul(oriented(m, sub(p, (V3){.13f,0,0})), m->size);
     SDL_FPoint screen = scene_project((Vec2){m->origin.x+w.x,m->origin.y+w.y}, w.z);
     float diffuse = positive(dot(n,(V3){-.48f,-.52f,.70f}));
-    float facing = dot(n,(V3){0,.73f,.68f});
-    float rim = .16f * (1 - sat(facing)) * positive(n.x+.33f*n.z);
+    float rim = .16f * (1 - sat(v->facing)) * positive(n.x+.33f*n.z);
     float highlight = dot(n,(V3){-.32f,.14f,.94f});
     float spec = highlight > 0 ? mat.gloss * powf(highlight,12) : 0;
     float marks = 1;
@@ -78,33 +96,44 @@ static MeshPoint project_point(const Mesh *m, V3 p, V3 n, Material mat)
     SDL_Color c = {(Uint8)(255*sat((mat.color.r*exposure+148*spec)/255+flash)),
         (Uint8)(255*sat((mat.color.g*(exposure+.035f)+129*spec)/255+flash*.65f)),
         (Uint8)(255*sat((mat.color.b*(exposure+.09f)+100*spec)/255+flash*.30f)),255};
-    return (MeshPoint){{screen,c,{0,0}}, w.y + w.z*.92f, facing};
+    v->vertex = (SDL_Vertex){screen,c,{0,0}};
+    v->depth = w.y + w.z*.92f;
+    v->projected = true;
 }
 
-static void emit(Mesh *m, MeshPoint a, MeshPoint b, MeshPoint c)
+static void emit(Mesh *m, MeshPoint *a, MeshPoint *b, MeshPoint *c, Material mat)
 {
-    if (a.facing+b.facing+c.facing <= 0 || m->count >= TRI_CAP) return;
-    m->triangles[m->count++] = (Triangle){{a.vertex,b.vertex,c.vertex},(a.depth+b.depth+c.depth)/3};
+    if (a->facing+b->facing+c->facing <= 0 || m->count >= TRI_CAP) return;
+    project_point(m,a,mat);
+    project_point(m,b,mat);
+    project_point(m,c,mat);
+    m->triangles[m->count++] = (Triangle){{a->vertex,b->vertex,c->vertex},(a->depth+b->depth+c->depth)/3};
 }
 
 static void ellipsoid(Mesh *m, V3 position, V3 radii, V3 axis, Material mat, int detail)
 {
-    MeshPoint v[(MAX_RINGS+1)*MAX_DETAIL];
+    MeshPoint rows[2][MAX_DETAIL];
     int rings = detail / 2;
     const V3 *grid = sphere_grid(detail);
     V3 a = unit(axis);
     V3 b = unit(cross(fabsf(a.z) > .85f ? (V3){1,0,0} : (V3){0,0,1},a));
     V3 c = cross(a,b);
-    for (int i = 0; i < (rings+1)*detail; ++i) {
-        V3 q = grid[i];
-        V3 p = add(position,add(mul(a,q.z*radii.x),add(mul(b,q.x*radii.y),mul(c,q.y*radii.z))));
-        V3 n = add(mul(a,q.z/radii.x),add(mul(b,q.x/radii.y),mul(c,q.y/radii.z)));
-        v[i] = project_point(m,p,n,mat);
-    }
-    for (int j = 0; j < rings; ++j) for (int i = 0; i < detail; ++i) {
-        int k = i+1 < detail ? i+1 : 0, row = j*detail, next = row+detail;
-        if (j > 0) emit(m,v[row+i],v[next+i],v[row+k]);
-        if (j+1 < rings) emit(m,v[row+k],v[next+i],v[next+k]);
+    /* Adjacent strips share one ring; older rings can be overwritten. */
+    for (int j = 0; j <= rings; ++j) {
+        MeshPoint *next = rows[j&1];
+        for (int i = 0; i < detail; ++i) {
+            V3 q = grid[j*detail+i];
+            V3 p = add(position,add(mul(a,q.z*radii.x),add(mul(b,q.x*radii.y),mul(c,q.y*radii.z))));
+            V3 n = add(mul(a,q.z/radii.x),add(mul(b,q.x/radii.y),mul(c,q.y/radii.z)));
+            prepare_point(m,&next[i],p,n);
+        }
+        if (j == 0) continue;
+        MeshPoint *row = rows[(j-1)&1];
+        for (int i = 0; i < detail; ++i) {
+            int k = i+1 < detail ? i+1 : 0;
+            if (j > 1) emit(m,&row[i],&next[i],&row[k],mat);
+            if (j < rings) emit(m,&row[k],&next[i],&next[k],mat);
+        }
     }
 }
 
@@ -119,19 +148,19 @@ static void pointed(Mesh *m, V3 root, V3 mid, V3 tip, float width, Material mat)
     V3 axis = unit(sub(tip,root));
     V3 a = unit(cross(axis,(V3){1,0,0})), b = unit(cross(axis,a));
     enum { SIDES = 8 };
-    MeshPoint base[SIDES], bend[SIDES];
-    MeshPoint point = project_point(m,tip,axis,mat);
+    MeshPoint base[SIDES], bend[SIDES], point;
+    prepare_point(m,&point,tip,axis);
     const V3 *equator = sphere_grid(SIDES)+SIDES*(SIDES/4);
     for (int i = 0; i < SIDES; ++i) {
         V3 n = add(mul(a,equator[i].x),mul(b,equator[i].y));
-        base[i] = project_point(m,add(root,mul(n,width)),n,mat);
-        bend[i] = project_point(m,add(mid,mul(n,width*.51f)),add(n,mul(axis,.26f)),mat);
+        prepare_point(m,&base[i],add(root,mul(n,width)),n);
+        prepare_point(m,&bend[i],add(mid,mul(n,width*.51f)),add(n,mul(axis,.26f)));
     }
     for (int i = 0; i < SIDES; ++i) {
         int j = (i+1)%SIDES;
-        emit(m,base[i],base[j],bend[j]);
-        emit(m,base[i],bend[j],bend[i]);
-        emit(m,bend[i],bend[j],point);
+        emit(m,&base[i],&base[j],&bend[j],mat);
+        emit(m,&base[i],&bend[j],&bend[i],mat);
+        emit(m,&bend[i],&bend[j],&point,mat);
     }
 }
 
@@ -139,6 +168,46 @@ static int order(const void *left, const void *right)
 {
     const Triangle *a = left, *b = right;
     return (a->depth > b->depth) - (a->depth < b->depth);
+}
+
+/* Sort compact depth/index pairs without ever moving a vertex. Equal depths
+ * have no portable qsort tie order: for such meshes leave the original
+ * triangle array untouched and let the original sort decide, as before. */
+static const uint16_t *unique_depth_order(const Mesh *m)
+{
+    if (sizeof(float)!=sizeof(uint32_t) || FLT_RADIX!=2 || FLT_MANT_DIG!=24 || FLT_MAX_EXP!=128) return NULL;
+    /* Scratch is reused by the single render thread, not allocated on its stack. */
+    enum { HASH_BITS=13, HASH_SIZE=1<<HASH_BITS };
+    _Static_assert(TRI_CAP<HASH_SIZE && TRI_CAP<UINT16_MAX,"depth index capacity");
+    static uint16_t seen[HASH_SIZE],indices[2][TRI_CAP];
+    static uint32_t keys[TRI_CAP];
+    unsigned bins[4][256]={{0}};
+    memset(seen,0,sizeof seen);
+    for (unsigned i=0;i<m->count;++i) {
+        uint32_t bits;
+        memcpy(&bits,&m->triangles[i].depth,sizeof bits);
+        if ((bits & 0x7f800000u)==0x7f800000u) return NULL;
+        if ((bits & 0x7fffffffu)==0) bits=0; /* -0 compares equal to +0. */
+        uint32_t key=(bits & 0x80000000u) ? ~bits : bits ^ 0x80000000u;
+        /* Check before sorting, so symmetric poses never pay for two sorts. */
+        unsigned slot=(key*2654435761u)>>(32-HASH_BITS);
+        while (seen[slot]) {
+            if (keys[seen[slot]-1]==key) return NULL;
+            slot=(slot+1) & (HASH_SIZE-1);
+        }
+        seen[slot]=(uint16_t)(i+1);
+        keys[i]=key;
+        indices[0][i]=(uint16_t)i;
+        for (unsigned pass=0;pass<4;++pass) ++bins[pass][(key>>(8*pass)) & 255u];
+    }
+    for (unsigned pass=0;pass<4;++pass) {
+        unsigned *offset=bins[pass],sum=0;
+        for (unsigned k=0;k<256;++k) { unsigned n=offset[k]; offset[k]=sum; sum+=n; }
+        const uint16_t *src=indices[pass&1];
+        uint16_t *dst=indices[(pass+1)&1];
+        for (unsigned i=0;i<m->count;++i) dst[offset[(keys[src[i]]>>(8*pass)) & 255u]++]=src[i];
+    }
+    return indices[0];
 }
 
 void boar_draw(SDL_Renderer *r, const Game *g, bool boss, BoarPose pose)
@@ -221,8 +290,15 @@ void boar_draw(SDL_Renderer *r, const Game *g, bool boss, BoarPose pose)
                 (V3){x-.13f,0,z+(.16f-.009f*i)*crest},.057f,mane);
         }
     }
-    qsort(m.triangles,m.count,sizeof m.triangles[0],order);
+    const uint16_t *indices=unique_depth_order(&m);
+    if (!indices) qsort(m.triangles,m.count,sizeof m.triangles[0],order);
     SDL_Vertex vertices[TRI_CAP*3];
-    for (size_t i=0;i<m.count;++i) for (int j=0;j<3;++j) vertices[i*3+j]=m.triangles[i].vertex[j];
+    for (size_t i=0;i<m.count;++i)
+        memcpy(vertices+3*i,m.triangles[indices?indices[i]:i].vertex,3*sizeof *vertices);
+    /* Every mesh vertex is opaque; skip the software backend's blend surfaces. */
+    SDL_BlendMode previous = SDL_BLENDMODE_BLEND;
+    SDL_GetRenderDrawBlendMode(r,&previous);
+    SDL_SetRenderDrawBlendMode(r,SDL_BLENDMODE_NONE);
     SDL_RenderGeometry(r,NULL,vertices,(int)m.count*3,NULL,0);
+    SDL_SetRenderDrawBlendMode(r,previous);
 }
